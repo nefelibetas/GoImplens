@@ -24,7 +24,7 @@ type Person struct{}
 func (Person) Greet() string { return "hi" }
 `)
 
-	m, err := loadModuleWithCache(root)
+	m, err := loadModuleWithCache(root, false)
 	if err != nil {
 		t.Fatalf("first load: %v", err)
 	}
@@ -37,11 +37,11 @@ func (Person) Greet() string { return "hi" }
 		t.Fatalf("expected cache file, err=%v entries=%d", err, len(entries))
 	}
 
-	snap, ok := computeModuleSnapshot(root)
+	snap, ok := computeModuleSnapshot(root, false)
 	if !ok {
 		t.Fatal("module should be cacheable")
 	}
-	cached := readModuleCache(root, snap)
+	cached := readModuleCache(root, snap, false)
 	if cached == nil {
 		t.Fatal("expected cache hit")
 	}
@@ -68,23 +68,23 @@ type Person struct{}
 func (Person) Greet() string { return "hi" }
 func (p *Person) Bye() string { return "bye" }
 `)
-	newSnap, ok := computeModuleSnapshot(root)
+	newSnap, ok := computeModuleSnapshot(root, false)
 	if !ok {
 		t.Fatal("module should still be cacheable")
 	}
-	if readModuleCache(root, newSnap) != nil {
+	if readModuleCache(root, newSnap, false) != nil {
 		t.Fatal("cache must miss after declaration change")
 	}
 
 	// A fresh (uncached) load picks up the change and refreshes the cache.
-	m2, err := loadModuleWithCache(root)
+	m2, err := loadModuleWithCache(root, false)
 	if err != nil {
 		t.Fatalf("second load: %v", err)
 	}
 	if impls := m2.Implementations["example.com/cached.Greeter"]; len(impls) != 1 || impls[0].Name != "cached.Person" {
 		t.Fatalf("reloaded implementations = %+v", impls)
 	}
-	if readModuleCache(root, newSnap) == nil {
+	if readModuleCache(root, newSnap, false) == nil {
 		t.Fatal("cache should be refreshed after reload")
 	}
 }
@@ -102,25 +102,25 @@ func TestModuleCacheInvalidatesLocalReplaceTarget(t *testing.T) {
 	otherFile := filepath.Join(other, "other.go")
 	writeFile(t, otherFile, "package other\n\ntype Kind struct{}\n")
 
-	if _, err := loadModuleWithCache(root); err != nil {
+	if _, err := loadModuleWithCache(root, false); err != nil {
 		t.Fatalf("first load: %v", err)
 	}
 
-	snap, ok := computeModuleSnapshot(root)
+	snap, ok := computeModuleSnapshot(root, false)
 	if !ok {
 		t.Fatal("module with local replace should be cacheable")
 	}
-	if readModuleCache(root, snap) == nil {
+	if readModuleCache(root, snap, false) == nil {
 		t.Fatal("expected cache hit before target change")
 	}
 
 	// Changing a declaration in the local replace target must invalidate the cache.
 	writeFile(t, otherFile, "package other\n\ntype Kind struct{ N int }\n")
-	newSnap, ok := computeModuleSnapshot(root)
+	newSnap, ok := computeModuleSnapshot(root, false)
 	if !ok {
 		t.Fatal("module should still be cacheable")
 	}
-	if readModuleCache(root, newSnap) != nil {
+	if readModuleCache(root, newSnap, false) != nil {
 		t.Fatal("cache must miss after local replace target change")
 	}
 }
@@ -165,7 +165,7 @@ func TestModuleCacheSkipsTestFiles(t *testing.T) {
 	writeFile(t, filepath.Join(root, "demo.go"), "package tests\n\ntype T struct{}\n")
 	writeFile(t, filepath.Join(root, "demo_test.go"), "package tests\n\ntype Fake struct{}\n")
 
-	snap, ok := computeModuleSnapshot(root)
+	snap, ok := computeModuleSnapshot(root, false)
 	if !ok {
 		t.Fatal("expected cacheable module")
 	}

@@ -191,6 +191,10 @@ type DidChangeWatchedFilesParams struct {
 	Changes []FileEvent `json:"changes"`
 }
 
+type DidChangeConfigurationParams struct {
+	Settings any `json:"settings"`
+}
+
 type FileEvent struct {
 	URI  string         `json:"uri"`
 	Type FileChangeType `json:"type"`

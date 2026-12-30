@@ -33,6 +33,9 @@ type ModuleLoader struct {
 	timers  map[string]*time.Timer
 	loading map[string]chan struct{}
 
+	// includeTests controls whether _test.go files participate in analysis.
+	includeTests bool
+
 	// onReloaded is called after a background reload publishes a new module.
 	onReloaded func()
 }
@@ -50,6 +53,32 @@ func (l *ModuleLoader) SetOnReloaded(fn func()) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.onReloaded = fn
+}
+
+// SetIncludeTests updates whether test files are analyzed. Changing the setting
+// marks all cached modules stale and schedules reloads; existing snapshots keep
+// serving until the new ones are ready.
+func (l *ModuleLoader) SetIncludeTests(includeTests bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.includeTests == includeTests {
+		return
+	}
+	l.includeTests = includeTests
+	for root, entry := range l.entries {
+		if entry == nil {
+			continue
+		}
+		l.gens[root]++
+		entry.stale = true
+		l.scheduleLocked(root)
+	}
+}
+
+func (l *ModuleLoader) testsIncluded() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.includeTests
 }
 
 // Module returns the Module for fileURI's module.
@@ -82,9 +111,10 @@ func (l *ModuleLoader) Module(fileURI string) (*Module, error) {
 		ch := make(chan struct{})
 		l.loading[moduleRoot] = ch
 		gen := l.gens[moduleRoot]
+		includeTests := l.includeTests
 		l.mu.Unlock()
 
-		m, loadErr := loadModuleWithCache(moduleRoot)
+		m, loadErr := loadModuleWithCache(moduleRoot, includeTests)
 
 		l.mu.Lock()
 		delete(l.loading, moduleRoot)
@@ -115,9 +145,9 @@ func (l *ModuleLoader) Invalidate(filePath string) {
 }
 
 func (l *ModuleLoader) invalidateIfChanged(filePath string) bool {
-	// Test files are excluded from module analysis; saving them must not
-	// trigger a module reload.
-	if strings.HasSuffix(strings.ToLower(filePath), "_test.go") {
+	// Test files are excluded unless includeTests is enabled; saving them
+	// must not trigger a module reload when they are not analyzed.
+	if strings.HasSuffix(strings.ToLower(filePath), "_test.go") && !l.testsIncluded() {
 		return false
 	}
 	moduleRoot, err := findModuleRoot(filepath.Dir(filePath))
@@ -205,9 +235,10 @@ func (l *ModuleLoader) reload(moduleRoot string) {
 	ch := make(chan struct{})
 	l.loading[moduleRoot] = ch
 	gen := l.gens[moduleRoot]
+	includeTests := l.includeTests
 	l.mu.Unlock()
 
-	m, err := loadModuleWithCache(moduleRoot)
+	m, err := loadModuleWithCache(moduleRoot, includeTests)
 
 	l.mu.Lock()
 	delete(l.loading, moduleRoot)

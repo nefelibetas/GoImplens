@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"golang.org/x/tools/go/packages"
 )
@@ -75,16 +76,17 @@ type concreteInfo struct {
 
 // LoadModule loads every package under root and builds the CodeLens model.
 func LoadModule(root string) (*Module, error) {
-	return loadModule(root, nil)
+	return loadModule(root, nil, false)
 }
 
 // loadModule is LoadModule with optional precomputed module fingerprints.
-func loadModule(root string, precomputedFingerprints map[string]string) (*Module, error) {
-	cfg := &packages.Config{Mode: packageLoadMode, Dir: root}
+func loadModule(root string, precomputedFingerprints map[string]string, includeTests bool) (*Module, error) {
+	cfg := &packages.Config{Mode: packageLoadMode, Dir: root, Tests: includeTests}
 	pkgs, err := packages.Load(cfg, "./...")
 	if err != nil {
 		return nil, fmt.Errorf("load module: %w", err)
 	}
+	pkgs = selectRootPackages(pkgs)
 
 	m := &Module{
 		Root:                  root,
@@ -274,6 +276,36 @@ func loadModule(root string, precomputedFingerprints map[string]string) (*Module
 	}
 
 	return m, nil
+}
+
+// selectRootPackages drops the synthetic test main packages and, for packages
+// with tests, prefers the augmented test variant (which contains both regular
+// and _test.go files) over the base package to avoid collecting duplicate
+// types.
+func selectRootPackages(pkgs []*packages.Package) []*packages.Package {
+	hasVariant := make(map[string]bool)
+	for _, pkg := range pkgs {
+		if pkg == nil || isTestMainPackage(pkg) {
+			continue
+		}
+		if strings.Contains(pkg.ID, " [") {
+			hasVariant[pkg.PkgPath] = true
+		}
+	}
+	out := make([]*packages.Package, 0, len(pkgs))
+	for _, pkg := range pkgs {
+		if pkg == nil || isTestMainPackage(pkg) {
+			continue
+		}
+		if strings.Contains(pkg.ID, " [") || !hasVariant[pkg.PkgPath] {
+			out = append(out, pkg)
+		}
+	}
+	return out
+}
+
+func isTestMainPackage(pkg *packages.Package) bool {
+	return pkg.Name == "main" && pkg.PkgPath == pkg.ID && strings.HasSuffix(pkg.PkgPath, ".test")
 }
 
 func addCodeLens(m map[string][]CodeLens, loc Location, key, kind string) {

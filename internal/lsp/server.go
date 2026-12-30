@@ -58,6 +58,7 @@ func NewServer() *Server {
 	RegisterHandler(srv, "codeLens/resolve", srv.CodeLensResolve)
 	RegisterHandler(srv, "textDocument/didSave", srv.TextDocumentDidSave)
 	RegisterHandler(srv, "workspace/didChangeWatchedFiles", srv.WorkspaceDidChangeWatchedFiles)
+	RegisterHandler(srv, "workspace/didChangeConfiguration", srv.WorkspaceDidChangeConfiguration)
 	RegisterHandler(srv, "shutdown", srv.Shutdown)
 	RegisterHandler(srv, "exit", srv.Exit)
 	return srv

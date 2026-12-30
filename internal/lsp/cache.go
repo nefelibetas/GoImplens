@@ -14,7 +14,7 @@ import (
 
 // cacheSchemaVersion must be bumped whenever the cached Module format or the
 // fingerprint semantics change.
-const cacheSchemaVersion = 2
+const cacheSchemaVersion = 3
 
 type moduleSnapshot struct {
 	files     map[string]string // normalized path -> declaration fingerprint (or raw/module hash)
@@ -29,6 +29,7 @@ type diskCacheEntry struct {
 	GOOS               string            `json:"goos"`
 	GOARCH             string            `json:"goarch"`
 	Root               string            `json:"root"`
+	IncludeTests       bool              `json:"includeTests,omitempty"`
 	GoModHash          string            `json:"goModHash"`
 	GoSumHash          string            `json:"goSumHash"`
 	Files              map[string]string `json:"files"`
@@ -47,20 +48,24 @@ func moduleCacheDir() string {
 	return filepath.Join(dir, "goimplens")
 }
 
-func moduleCacheFile(moduleRoot string) string {
+func moduleCacheFile(moduleRoot string, includeTests bool) string {
 	dir := moduleCacheDir()
 	if dir == "" {
 		return ""
 	}
 	sum := sha256.Sum256([]byte(pathKey(moduleRoot)))
-	return filepath.Join(dir, "module-"+hex.EncodeToString(sum[:8])+".json")
+	suffix := ""
+	if includeTests {
+		suffix = "-tests"
+	}
+	return filepath.Join(dir, "module-"+hex.EncodeToString(sum[:8])+suffix+".json")
 }
 
 // computeModuleSnapshot fingerprints every non-test Go file in the module and
 // in any local replace targets, and hashes go.mod/go.sum. Local replace
 // targets are walked recursively so edits there invalidate the cache too.
 // It returns ok=false when the file set cannot be determined reliably.
-func computeModuleSnapshot(moduleRoot string) (moduleSnapshot, bool) {
+func computeModuleSnapshot(moduleRoot string, includeTests bool) (moduleSnapshot, bool) {
 	modBytes, err := os.ReadFile(filepath.Join(moduleRoot, "go.mod"))
 	if err != nil {
 		return moduleSnapshot{}, false
@@ -85,7 +90,7 @@ func computeModuleSnapshot(moduleRoot string) (moduleSnapshot, bool) {
 		}
 		seenDir[key] = true
 
-		goFiles, walkOK := collectModuleGoFiles(dir)
+		goFiles, walkOK := collectModuleGoFiles(dir, includeTests && key == pathKey(moduleRoot))
 		if !walkOK {
 			ok = false
 			return
@@ -124,9 +129,10 @@ func computeModuleSnapshot(moduleRoot string) (moduleSnapshot, bool) {
 	return snap, true
 }
 
-// collectModuleGoFiles lists non-test Go files in dir, skipping hidden and
-// unrelated directories the same way the module scan does.
-func collectModuleGoFiles(dir string) ([]string, bool) {
+// collectModuleGoFiles lists Go files in dir, skipping hidden and unrelated
+// directories the same way the module scan does. Test files are included only
+// when includeTests is set.
+func collectModuleGoFiles(dir string, includeTests bool) ([]string, bool) {
 	var files []string
 	ok := true
 	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
@@ -146,9 +152,13 @@ func collectModuleGoFiles(dir string) ([]string, bool) {
 			return nil
 		}
 		name := d.Name()
-		if strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") {
-			files = append(files, path)
+		if !strings.HasSuffix(name, ".go") {
+			return nil
 		}
+		if strings.HasSuffix(name, "_test.go") && !includeTests {
+			return nil
+		}
+		files = append(files, path)
 		return nil
 	})
 	return files, ok
@@ -242,8 +252,8 @@ func (s moduleSnapshot) equal(other moduleSnapshot) bool {
 	return true
 }
 
-func readModuleCache(moduleRoot string, snap moduleSnapshot) *Module {
-	file := moduleCacheFile(moduleRoot)
+func readModuleCache(moduleRoot string, snap moduleSnapshot, includeTests bool) *Module {
+	file := moduleCacheFile(moduleRoot, includeTests)
 	if file == "" {
 		return nil
 	}
@@ -260,6 +270,7 @@ func readModuleCache(moduleRoot string, snap moduleSnapshot) *Module {
 		entry.GoVersion != runtime.Version() ||
 		entry.GOOS != runtime.GOOS ||
 		entry.GOARCH != runtime.GOARCH ||
+		entry.IncludeTests != includeTests ||
 		entry.Module == nil ||
 		entry.ModuleFingerprints == nil ||
 		pathKey(entry.Root) != pathKey(moduleRoot) {
@@ -287,8 +298,8 @@ func readModuleCache(moduleRoot string, snap moduleSnapshot) *Module {
 	return entry.Module
 }
 
-func writeModuleCache(moduleRoot string, snap moduleSnapshot, m *Module) {
-	file := moduleCacheFile(moduleRoot)
+func writeModuleCache(moduleRoot string, snap moduleSnapshot, m *Module, includeTests bool) {
+	file := moduleCacheFile(moduleRoot, includeTests)
 	if file == "" || m == nil {
 		return
 	}
@@ -299,6 +310,7 @@ func writeModuleCache(moduleRoot string, snap moduleSnapshot, m *Module) {
 		GOOS:               runtime.GOOS,
 		GOARCH:             runtime.GOARCH,
 		Root:               moduleRoot,
+		IncludeTests:       includeTests,
 		GoModHash:          snap.goModHash,
 		GoSumHash:          snap.goSumHash,
 		Files:              snap.files,
@@ -335,10 +347,10 @@ func writeModuleCache(moduleRoot string, snap moduleSnapshot, m *Module) {
 
 // loadModuleWithCache loads a module, reusing a disk snapshot when every
 // file's declaration fingerprint, go.mod and go.sum are unchanged.
-func loadModuleWithCache(moduleRoot string) (*Module, error) {
-	snap, cacheable := computeModuleSnapshot(moduleRoot)
+func loadModuleWithCache(moduleRoot string, includeTests bool) (*Module, error) {
+	snap, cacheable := computeModuleSnapshot(moduleRoot, includeTests)
 	if cacheable {
-		if m := readModuleCache(moduleRoot, snap); m != nil {
+		if m := readModuleCache(moduleRoot, snap, includeTests); m != nil {
 			return m, nil
 		}
 	}
@@ -347,12 +359,12 @@ func loadModuleWithCache(moduleRoot string) (*Module, error) {
 			return snap.files
 		}
 		return nil
-	}())
+	}(), includeTests)
 	if err != nil {
 		return nil, err
 	}
 	if cacheable {
-		writeModuleCache(moduleRoot, snap, m)
+		writeModuleCache(moduleRoot, snap, m, includeTests)
 	}
 	return m, nil
 }

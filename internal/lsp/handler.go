@@ -20,6 +20,10 @@ func (srv *Server) Initialize(s *Session, p InitializeParams) (map[string]any, e
 	}
 	srv.clientSupportsRefresh.Store(refresh)
 
+	if opts, ok := p.InitializationOptions.(map[string]any); ok {
+		srv.applySettings(opts)
+	}
+
 	return map[string]any{
 		"capabilities": map[string]any{
 			"textDocumentSync": map[string]any{
@@ -40,6 +44,22 @@ func (srv *Server) Initialize(s *Session, p InitializeParams) (map[string]any, e
 
 func (srv *Server) Initialized(_ *Session, _ any) (any, error) {
 	return nil, nil
+}
+
+// WorkspaceDidChangeConfiguration applies settings pushed by the client.
+func (srv *Server) WorkspaceDidChangeConfiguration(_ *Session, p DidChangeConfigurationParams) (any, error) {
+	if settings, ok := p.Settings.(map[string]any); ok {
+		srv.applySettings(settings)
+	}
+	return nil, nil
+}
+
+// applySettings reads the GoImplLens options from initializationOptions or
+// workspace settings. Unknown keys are ignored.
+func (srv *Server) applySettings(settings map[string]any) {
+	if v, ok := settings["includeTests"].(bool); ok {
+		srv.ml.SetIncludeTests(v)
+	}
 }
 
 func (srv *Server) TextDocumentCodeLens(_ *Session, p CodeLensParams) ([]CodeLens, error) {
@@ -259,7 +279,7 @@ func (srv *Server) WorkspaceDidChangeWatchedFiles(_ *Session, p DidChangeWatched
 		if !strings.HasSuffix(lowerPath, ".go") && filepath.Base(filePath) != "go.mod" {
 			continue
 		}
-		if strings.HasSuffix(lowerPath, "_test.go") {
+		if strings.HasSuffix(lowerPath, "_test.go") && !srv.ml.testsIncluded() {
 			continue
 		}
 		root, err := findModuleRoot(filepath.Dir(filePath))
