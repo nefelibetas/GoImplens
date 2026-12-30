@@ -248,12 +248,30 @@ func (srv *Server) syncDocToModule(fileURI string, m *Module) {
 }
 
 func (srv *Server) WorkspaceDidChangeWatchedFiles(_ *Session, p DidChangeWatchedFilesParams) (any, error) {
+	// Group changes by module root. Large batches (branch switches, code
+	// generation) invalidate each affected module once instead of parsing a
+	// fingerprint for every file.
+	const largeBatchThreshold = 5
+	byRoot := make(map[string][]string)
 	for _, e := range p.Changes {
 		filePath := URIToPath(e.URI)
 		if !strings.HasSuffix(strings.ToLower(filePath), ".go") && filepath.Base(filePath) != "go.mod" {
 			continue
 		}
-		srv.ml.Invalidate(filePath)
+		root, err := findModuleRoot(filepath.Dir(filePath))
+		if err != nil {
+			continue
+		}
+		byRoot[root] = append(byRoot[root], filePath)
+	}
+	for root, paths := range byRoot {
+		if len(paths) > largeBatchThreshold {
+			srv.ml.InvalidateRoot(root)
+			continue
+		}
+		for _, filePath := range paths {
+			srv.ml.Invalidate(filePath)
+		}
 	}
 	return nil, nil
 }

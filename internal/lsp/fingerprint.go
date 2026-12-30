@@ -9,15 +9,19 @@ import (
 	"go/printer"
 	"go/token"
 	"os"
+	"runtime"
 	"strconv"
+	"strings"
+	"sync"
 
 	"golang.org/x/tools/go/packages"
 )
 
 // fileFingerprint returns a hash of the declarations that can affect interface
-// implementation results: the package clause, type declarations (including
-// interface methods and struct fields) and method signatures. Function bodies,
-// comments, imports, constants, variables and free functions are ignored.
+// implementation results: the package clause, build constraints, imports, type
+// declarations (including interface methods and struct fields) and method
+// signatures. Function bodies, comments (other than build constraints),
+// constants, variables and free functions are ignored.
 func fileFingerprint(path string) (string, error) {
 	src, err := os.ReadFile(path)
 	if err != nil {
@@ -48,6 +52,23 @@ func sourceFingerprint(filename string, src []byte) (string, error) {
 	}
 
 	writePart(file.Name.Name)
+
+	// Build constraints decide whether the file participates in the build at
+	// all, so they must be part of the fingerprint.
+	writePart(buildConstraints(src))
+
+	// Imports (aliases and paths) can change which package a type resolves to
+	// even when the type text itself is unchanged.
+	for _, imp := range file.Imports {
+		name := ""
+		if imp.Name != nil {
+			name = imp.Name.Name
+		}
+		writePart("import")
+		writePart(name)
+		writePart(imp.Path.Value)
+	}
+
 	for _, decl := range file.Decls {
 		switch d := decl.(type) {
 		case *ast.GenDecl:
@@ -71,30 +92,84 @@ func sourceFingerprint(filename string, src []byte) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// buildConstraints returns the normalized //go:build and // +build lines that
+// appear before the package clause.
+func buildConstraints(src []byte) string {
+	var parts []string
+	for raw := range strings.SplitSeq(string(src), "\n") {
+		line := strings.TrimSpace(raw)
+		if strings.HasPrefix(line, "package ") {
+			break
+		}
+		if strings.HasPrefix(line, "//go:build") || strings.HasPrefix(line, "// +build") || strings.HasPrefix(line, "//+build") {
+			parts = append(parts, line)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
 // buildFingerprints fingerprints the Go files of the root (module) packages.
 // Dependency files are not tracked; edits to them always trigger a reload.
 func buildFingerprints(roots []*packages.Package) map[string]string {
-	out := make(map[string]string)
+	seen := make(map[string]bool)
+	var files []string
 	for _, pkg := range roots {
 		if pkg == nil {
 			continue
 		}
-		files := pkg.GoFiles
-		if len(files) == 0 {
-			files = pkg.CompiledGoFiles
+		list := pkg.GoFiles
+		if len(list) == 0 {
+			list = pkg.CompiledGoFiles
 		}
-		for _, file := range files {
-			if _, done := out[pathKey(file)]; done {
+		for _, file := range list {
+			key := pathKey(file)
+			if seen[key] {
 				continue
 			}
-			fp, err := fileFingerprint(file)
-			if err != nil {
-				// A missing fingerprint makes Invalidate treat the file as
-				// changed, which is the safe default.
-				continue
-			}
-			out[pathKey(file)] = fp
+			seen[key] = true
+			files = append(files, file)
 		}
+	}
+
+	out := make(map[string]string, len(files))
+	if len(files) == 0 {
+		return out
+	}
+
+	workers := max(min(runtime.GOMAXPROCS(0), len(files)), 1)
+
+	type result struct {
+		key string
+		fp  string
+	}
+	results := make(chan result, len(files))
+	jobs := make(chan string)
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			for file := range jobs {
+				fp, err := fileFingerprint(file)
+				if err != nil {
+					// A missing fingerprint makes Invalidate treat the file as
+					// changed, which is the safe default.
+					continue
+				}
+				results <- result{key: pathKey(file), fp: fp}
+			}
+		}()
+	}
+	for _, file := range files {
+		jobs <- file
+	}
+	close(jobs)
+
+	wg.Wait()
+	close(results)
+	for r := range results {
+		out[r.key] = r.fp
 	}
 	return out
 }

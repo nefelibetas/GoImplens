@@ -131,8 +131,8 @@ func LoadModule(root string) (*Module, error) {
 
 	byMethodName := make(map[string][]*interfaceInfo)
 	for _, ii := range allInterfaces {
-		for i := 0; i < ii.iface.NumMethods(); i++ {
-			name := ii.iface.Method(i).Name()
+		for method := range ii.iface.Methods() {
+			name := method.Name()
 			byMethodName[name] = append(byMethodName[name], ii)
 		}
 	}
@@ -146,8 +146,7 @@ func LoadModule(root string) (*Module, error) {
 
 		// Map method selections that are declared directly on c to their keys.
 		ownMethods := make(map[*types.Func]string)
-		for i := 0; i < ms.Len(); i++ {
-			sel := ms.At(i)
+		for sel := range ms.Methods() {
 			fn, ok := sel.Obj().(*types.Func)
 			if !ok {
 				continue
@@ -172,8 +171,8 @@ func LoadModule(root string) (*Module, error) {
 		// the type's method set. This avoids checking every interface against
 		// every concrete type.
 		candidates := make(map[string]*interfaceInfo)
-		for i := 0; i < ms.Len(); i++ {
-			obj := ms.At(i).Obj()
+		for method := range ms.Methods() {
+			obj := method.Obj()
 			for _, ii := range byMethodName[obj.Name()] {
 				candidates[ii.key] = ii
 			}
@@ -192,8 +191,7 @@ func LoadModule(root string) (*Module, error) {
 				})
 			}
 
-			for j := 0; j < ii.iface.NumMethods(); j++ {
-				im := ii.iface.Method(j)
+			for im := range ii.iface.Methods() {
 				sel := ms.Lookup(im.Pkg(), im.Name())
 				if sel == nil {
 					continue

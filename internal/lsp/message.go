@@ -108,8 +108,8 @@ func PathToURI(path string) string {
 	path = filepath.Clean(path)
 
 	if runtime.GOOS == "windows" {
-		if strings.HasPrefix(path, `\\`) {
-			rest := strings.TrimPrefix(path, `\\`)
+		if after, ok := strings.CutPrefix(path, `\\`); ok {
+			rest := after
 			host, sharePath, ok := strings.Cut(rest, `\`)
 			if ok && host != "" {
 				return (&url.URL{

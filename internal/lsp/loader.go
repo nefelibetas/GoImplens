@@ -84,7 +84,7 @@ func (l *ModuleLoader) Module(fileURI string) (*Module, error) {
 		gen := l.gens[moduleRoot]
 		l.mu.Unlock()
 
-		m, loadErr := LoadModule(moduleRoot)
+		m, loadErr := loadModuleWithCache(moduleRoot)
 
 		l.mu.Lock()
 		delete(l.loading, moduleRoot)
@@ -202,7 +202,7 @@ func (l *ModuleLoader) reload(moduleRoot string) {
 	gen := l.gens[moduleRoot]
 	l.mu.Unlock()
 
-	m, err := LoadModule(moduleRoot)
+	m, err := loadModuleWithCache(moduleRoot)
 
 	l.mu.Lock()
 	delete(l.loading, moduleRoot)

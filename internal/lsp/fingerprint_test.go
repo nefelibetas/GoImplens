@@ -100,6 +100,85 @@ func (r *Rect) Area() int { return r.W * r.H }
 	}
 }
 
+func TestSourceFingerprintImportsAndBuildTags(t *testing.T) {
+	base := `package demo
+
+import "io"
+
+type Buf struct{}
+
+func (Buf) Write(p []byte) (int, error) { return len(p), nil }
+
+var _ io.Writer = Buf{}
+`
+	aliasChanged := `package demo
+
+import stdio "io"
+
+type Buf struct{}
+
+func (Buf) Write(p []byte) (int, error) { return len(p), nil }
+
+var _ stdio.Writer = Buf{}
+`
+	pathChanged := `package demo
+
+import "bytes"
+
+type Buf struct{}
+
+func (Buf) Write(p []byte) (int, error) { return len(p), nil }
+`
+
+	baseFP, err := sourceFingerprint("a.go", []byte(base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliasFP, err := sourceFingerprint("a.go", []byte(aliasChanged))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if baseFP == aliasFP {
+		t.Fatal("import alias change must change the fingerprint")
+	}
+	pathFP, err := sourceFingerprint("a.go", []byte(pathChanged))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if baseFP == pathFP {
+		t.Fatal("import path change must change the fingerprint")
+	}
+
+	linux := "//go:build linux\n\n" + base
+	windows := "//go:build windows\n\n" + base
+	linuxFP, err := sourceFingerprint("a.go", []byte(linux))
+	if err != nil {
+		t.Fatal(err)
+	}
+	windowsFP, err := sourceFingerprint("a.go", []byte(windows))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if linuxFP == windowsFP {
+		t.Fatal("build constraint change must change the fingerprint")
+	}
+
+	// Build constraints must also differ from a file without them.
+	if linuxFP == baseFP {
+		t.Fatal("adding a build constraint must change the fingerprint")
+	}
+
+	// Ordinary comments still do not affect the fingerprint.
+	commented := "// package comment\n\n" + base
+	commentFP, err := sourceFingerprint("a.go", []byte(commented))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if commentFP != baseFP {
+		t.Fatal("ordinary comments must not change the fingerprint")
+	}
+}
+
 func TestLoaderSkipsBodyOnlySave(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/demo\n\ngo 1.26\n")
