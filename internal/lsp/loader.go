@@ -2,6 +2,7 @@ package lsp
 
 import (
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -104,14 +105,60 @@ func (l *ModuleLoader) Module(fileURI string) (*Module, error) {
 	}
 }
 
-// Invalidate marks the module owning filePath as stale. The cached module is
-// kept and served until the debounced background reload completes.
+// Invalidate re-checks the module owning filePath. If the changed file's
+// declaration fingerprint matches the cached snapshot, the cached analysis is
+// still valid and no reload is scheduled (body-only edits, comments, etc.).
+// Any structural change marks the module stale and schedules a debounced
+// background reload.
 func (l *ModuleLoader) Invalidate(filePath string) {
+	l.invalidateIfChanged(filePath)
+}
+
+func (l *ModuleLoader) invalidateIfChanged(filePath string) bool {
 	moduleRoot, err := findModuleRoot(filepath.Dir(filePath))
 	if err != nil {
-		return
+		return false
 	}
-	l.InvalidateRoot(moduleRoot)
+
+	// Non-Go files (e.g. go.mod) always affect analysis.
+	if !strings.EqualFold(filepath.Ext(filePath), ".go") {
+		l.InvalidateRoot(moduleRoot)
+		return true
+	}
+
+	key := pathKey(filePath)
+	l.mu.Lock()
+	entry := l.entries[moduleRoot]
+	if entry == nil {
+		// No snapshot yet; bump the generation so an in-flight load is
+		// treated as stale when it completes.
+		l.invalidateRootLocked(moduleRoot)
+		l.mu.Unlock()
+		return true
+	}
+	l.mu.Unlock()
+
+	newFP, err := fileFingerprint(filePath)
+	if err != nil {
+		// Deleted or unreadable file: fall back to a reload.
+		l.InvalidateRoot(moduleRoot)
+		return true
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entry = l.entries[moduleRoot]
+	if entry == nil {
+		// A reload completed or the module was cleared while we parsed.
+		// Nothing to invalidate.
+		return false
+	}
+	oldFP, ok := entry.mod.fingerprints[key]
+	if ok && oldFP == newFP {
+		return false
+	}
+	l.invalidateRootLocked(moduleRoot)
+	return true
 }
 
 // InvalidateRoot marks the given module root as stale and schedules a reload.

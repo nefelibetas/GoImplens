@@ -10,7 +10,8 @@ Fork of [vectier/golens](https://github.com/vectier/golens) with:
 - Removed interface *reference* counts (only implementation counts remain).
 - New **method CodeLens**: concrete methods show `implements pkg.Interface` and jump to the interface method declarations.
 - Lower load cost: type-check only via `go/packages` without retaining ASTs/TypesInfo; candidate interfaces found by method name instead of checking every interface × every type.
-- Background cache invalidation on save/watch events with debounced reload and `workspace/codeLens/refresh`.
+- Incremental saves: each file's type declarations and method signatures are fingerprinted on load. Saves that only change function bodies, comments or other non-structural code skip the full module reload entirely.
+- Background cache invalidation on structural save/watch events with debounced reload and `workspace/codeLens/refresh`.
 
 ## CodeLens output
 

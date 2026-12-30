@@ -55,7 +55,15 @@ func (d lineDiff) mapLine(line int) (int, bool) {
 		}
 		return mapped, true
 	}
-	return 0, false
+	newCount := d.newEnd - d.newStart
+	if newCount <= 0 {
+		return 0, false
+	}
+	offset := line - d.oldStart
+	if offset >= newCount {
+		offset = newCount - 1
+	}
+	return d.newStart + offset, true
 }
 
 func (d lineDiff) mapRange(r Range) (Range, bool) {

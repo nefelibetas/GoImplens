@@ -36,6 +36,10 @@ type Module struct {
 
 	// CodeLens maps a normalized file path to unresolved CodeLens entries.
 	CodeLens map[string][]CodeLens
+
+	// fingerprints maps normalized file paths to declaration fingerprints
+	// captured when this snapshot was loaded.
+	fingerprints map[string]string
 }
 
 type Implementation struct {
@@ -82,6 +86,7 @@ func LoadModule(root string) (*Module, error) {
 		Implementations:       make(map[string][]Implementation),
 		MethodImplementations: make(map[string][]MethodImplementation),
 		CodeLens:              make(map[string][]CodeLens),
+		fingerprints:          buildFingerprints(pkgs),
 	}
 
 	allInterfaces := make(map[string]*interfaceInfo)
