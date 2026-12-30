@@ -19,8 +19,7 @@ const packageLoadMode = packages.NeedName |
 	packages.NeedCompiledGoFiles |
 	packages.NeedImports |
 	packages.NeedDeps |
-	packages.NeedTypes |
-	packages.NeedTypesSizes
+	packages.NeedTypes
 
 // Module holds the computed CodeLens data for one Go module. It is immutable
 // after LoadModule returns.
@@ -101,15 +100,15 @@ func LoadModule(root string) (*Module, error) {
 	// graph.
 	seenImported := make(map[*types.Package]bool)
 	for _, pkg := range pkgs {
-		if pkg == nil {
+		if pkg == nil || pkg.Types == nil {
 			continue
 		}
-		for _, imp := range pkg.Imports {
-			if imp == nil || imp.Types == nil || rootTypes[imp.Types] || seenImported[imp.Types] {
+		for _, imported := range pkg.Types.Imports() {
+			if imported == nil || rootTypes[imported] || seenImported[imported] {
 				continue
 			}
-			seenImported[imp.Types] = true
-			collectImportedInterfaces(imp, allInterfaces)
+			seenImported[imported] = true
+			collectImportedInterfaces(imported, allInterfaces)
 		}
 	}
 
@@ -324,11 +323,11 @@ func collectRootPackage(
 	}
 }
 
-func collectImportedInterfaces(pkg *packages.Package, allInterfaces map[string]*interfaceInfo) {
-	if pkg.Types == nil {
+func collectImportedInterfaces(pkg *types.Package, allInterfaces map[string]*interfaceInfo) {
+	if pkg == nil {
 		return
 	}
-	scope := pkg.Types.Scope()
+	scope := pkg.Scope()
 	for _, name := range scope.Names() {
 		obj, ok := scope.Lookup(name).(*types.TypeName)
 		if !ok || obj.IsAlias() || !obj.Exported() {
@@ -350,7 +349,11 @@ func collectImportedInterfaces(pkg *packages.Package, allInterfaces map[string]*
 		if _, exists := allInterfaces[key]; exists {
 			continue
 		}
-		loc, _ := objectLocation(pkg.Fset, obj.Pos(), obj.Name())
+		// Imported packages are not parsed from source, so method and type
+		// positions usually point into export data and are not useful for
+		// navigation. Keep the declaration only when it maps to a real file.
+		fset := token.NewFileSet()
+		loc, _ := objectLocation(fset, obj.Pos(), obj.Name())
 		allInterfaces[key] = &interfaceInfo{
 			key:         key,
 			named:       named,
@@ -358,7 +361,7 @@ func collectImportedInterfaces(pkg *packages.Package, allInterfaces map[string]*
 			location:    loc,
 			displayName: typeDisplayName(named),
 			isModule:    false,
-			fset:        pkg.Fset,
+			fset:        fset,
 		}
 	}
 }

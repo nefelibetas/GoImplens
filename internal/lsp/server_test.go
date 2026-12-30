@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,7 +14,7 @@ func TestServerInitializeAndCodeLens(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/lspdemo\n\ngo 1.26\n")
 	srcPath := filepath.Join(root, "demo.go")
-	writeFile(t, srcPath, `package lspdemo
+	src := `package lspdemo
 
 type Greeter interface {
 	Greet() string
@@ -24,7 +23,8 @@ type Greeter interface {
 type Person struct{}
 
 func (Person) Greet() string { return "hi" }
-`)
+`
+	writeFile(t, srcPath, src)
 
 	srv := NewServer()
 	inR, inW := io.Pipe()
@@ -50,22 +50,30 @@ func (Person) Greet() string { return "hi" }
 		}
 		return m
 	}
+	readResponse := func(id int) map[string]any {
+		t.Helper()
+		for {
+			m := readMsg()
+			if fmt.Sprint(m["id"]) == fmt.Sprint(id) && m["method"] == nil {
+				return m
+			}
+		}
+	}
+	request := func(id int, method string, params any) map[string]any {
+		t.Helper()
+		writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+		return readResponse(id)
+	}
 
 	fileURI := PathToURI(srcPath)
-	writeMsg(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      1,
-		"method":  "initialize",
-		"params": map[string]any{
-			"capabilities": map[string]any{
-				"workspace": map[string]any{
-					"codeLens": map[string]any{"refreshSupport": true},
-				},
+	initResp := request(1, "initialize", map[string]any{
+		"capabilities": map[string]any{
+			"workspace": map[string]any{
+				"codeLens": map[string]any{"refreshSupport": true},
 			},
-			"rootUri": fileURI,
 		},
+		"rootUri": fileURI,
 	})
-	initResp := readMsg()
 	if initResp["error"] != nil {
 		t.Fatalf("initialize error: %v", initResp["error"])
 	}
@@ -75,16 +83,32 @@ func (Person) Greet() string { return "hi" }
 	writeMsg(map[string]any{"jsonrpc": "2.0", "method": "initialized", "params": map[string]any{}})
 	writeMsg(map[string]any{
 		"jsonrpc": "2.0",
-		"id":      2,
-		"method":  "textDocument/codeLens",
+		"method":  "textDocument/didOpen",
 		"params": map[string]any{
-			"textDocument": map[string]any{"uri": fileURI},
+			"textDocument": map[string]any{"uri": fileURI, "languageId": "go", "version": 1, "text": src},
 		},
 	})
-	lensResp := readMsg()
-	if fmt.Sprint(lensResp["id"]) != "2" {
-		t.Fatalf("expected response for request 2, got %v", lensResp)
+
+	// First CodeLens request must not block: it returns an empty list while the
+	// module is loaded in the background.
+	first := request(2, "textDocument/codeLens", map[string]any{
+		"textDocument": map[string]any{"uri": fileURI},
+	})
+	if result, ok := first["result"].([]any); !ok || len(result) != 0 {
+		t.Fatalf("expected empty initial lens list, got %v", first)
 	}
+
+	// The server sends workspace/codeLens/refresh after loading; wait for it.
+	for {
+		m := readMsg()
+		if m["method"] == "workspace/codeLens/refresh" {
+			break
+		}
+	}
+
+	lensResp := request(3, "textDocument/codeLens", map[string]any{
+		"textDocument": map[string]any{"uri": fileURI},
+	})
 	result, ok := lensResp["result"].([]any)
 	if !ok {
 		t.Fatalf("unexpected codeLens result: %v", lensResp)
@@ -93,26 +117,23 @@ func (Person) Greet() string { return "hi" }
 		t.Fatalf("got %d lenses, want 2 (interface + method): %v", len(result), result)
 	}
 
+	titles := map[string]string{}
 	for i, raw := range result {
 		lens := raw.(map[string]any)
-		lens["jsonrpc"] = "2.0"
-		writeMsg(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      10 + i,
-			"method":  "codeLens/resolve",
-			"params":  lens,
-		})
-		resp := readMsg()
+		resp := request(10+i, "codeLens/resolve", lens)
 		res := resp["result"].(map[string]any)
 		cmd, ok := res["command"].(map[string]any)
 		if !ok {
 			t.Fatalf("resolved lens %d has no command: %v", i, res)
 		}
 		title := cmd["title"].(string)
+		rng := res["range"].(map[string]any)["start"].(map[string]any)
+		line := rng["line"].(float64)
+		titles[fmt.Sprintf("%v", line)] = title
 		if i == 0 && title != "1 implementation: lspdemo.Person" {
 			t.Fatalf("interface lens title = %q, want \"1 implementation: lspdemo.Person\"", title)
 		}
-		if i == 1 && !strings.Contains(title, "implements") || (i == 1 && !strings.Contains(title, "lspdemo.Greeter")) {
+		if i == 1 && (!strings.Contains(title, "implements") || !strings.Contains(title, "lspdemo.Greeter")) {
 			t.Fatalf("method lens title = %q, want implements lspdemo.Greeter", title)
 		}
 		if cmd["command"] != "editor.action.showReferences" {
@@ -120,6 +141,29 @@ func (Person) Greet() string { return "hi" }
 		}
 	}
 
-	inW.Close()
-	_ = os.RemoveAll(root)
+	// Simulate pressing Enter twice above the interface declaration. The
+	// cached lens positions must shift instead of staying stale.
+	edited := "\n\n" + src
+	writeMsg(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "textDocument/didChange",
+		"params": map[string]any{
+			"textDocument":   map[string]any{"uri": fileURI, "version": 2},
+			"contentChanges": []any{map[string]any{"text": edited}},
+		},
+	})
+	shiftedResp := request(20, "textDocument/codeLens", map[string]any{
+		"textDocument": map[string]any{"uri": fileURI},
+	})
+	shifted, ok := shiftedResp["result"].([]any)
+	if !ok || len(shifted) != 2 {
+		t.Fatalf("got %d lenses after edit, want 2: %v", len(shifted), shiftedResp)
+	}
+	for _, raw := range shifted {
+		lens := raw.(map[string]any)
+		line := lens["range"].(map[string]any)["start"].(map[string]any)["line"].(float64)
+		if line < 2 {
+			t.Fatalf("lens did not shift after inserting lines above: line %v", line)
+		}
+	}
 }

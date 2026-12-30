@@ -28,17 +28,32 @@ type Server struct {
 	// clientSupportsRefresh records workspace.codeLens.refreshSupport from
 	// the initialize request.
 	clientSupportsRefresh atomic.Bool
+
+	docsMu sync.Mutex
+	docs   map[string]*documentState
+}
+
+type documentState struct {
+	path     string
+	current  string
+	saved    string
+	baseline string
+	module   *Module
 }
 
 func NewServer() *Server {
 	srv := &Server{
 		handlers: make(HandlerRegistry),
 		ml:       NewModuleLoader(),
+		docs:     make(map[string]*documentState),
 	}
 	srv.ml.SetOnReloaded(srv.refreshCodeLenses)
 
 	RegisterHandler(srv, "initialize", srv.Initialize)
 	RegisterHandler(srv, "initialized", srv.Initialized)
+	RegisterHandler(srv, "textDocument/didOpen", srv.TextDocumentDidOpen)
+	RegisterHandler(srv, "textDocument/didChange", srv.TextDocumentDidChange)
+	RegisterHandler(srv, "textDocument/didClose", srv.TextDocumentDidClose)
 	RegisterHandler(srv, "textDocument/codeLens", srv.TextDocumentCodeLens)
 	RegisterHandler(srv, "codeLens/resolve", srv.CodeLensResolve)
 	RegisterHandler(srv, "textDocument/didSave", srv.TextDocumentDidSave)

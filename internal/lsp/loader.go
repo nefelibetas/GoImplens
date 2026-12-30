@@ -7,28 +7,27 @@ import (
 )
 
 // reloadDebounce coalesces bursts of file events (save + watcher events) into
-// a single module reload.
-const reloadDebounce = 150 * time.Millisecond
+// a single module reload. Reloads always run in the background; cached lens
+// data keeps being served while a new snapshot is being computed.
+const reloadDebounce = 300 * time.Millisecond
 
 type cacheEntry struct {
-	modType *Module
-	loaded  time.Time
-	gen     uint64
+	mod   *Module
+	stale bool
 }
 
-// ModuleLoader caches one Module per module root and deduplicates concurrent
-// loads. A stale module is still served while a newer one is being built in
-// the background, so CodeLens requests never block on a full type-check.
+// ModuleLoader caches one Module per module root. Loading is lazy: the first
+// request for a module (or a request after invalidation) triggers a background
+// load and returns immediately (stale data or nil). When the load completes,
+// the client is asked to refresh CodeLens.
 type ModuleLoader struct {
 	mu      sync.Mutex
 	entries map[string]*cacheEntry
 	gens    map[string]uint64
-	dirty   map[string]bool
 	timers  map[string]*time.Timer
-	loading map[string]chan struct{}
+	loading map[string]bool
 
-	// onReloaded is called from the loader goroutine when a deferred reload
-	// finishes, so the server can refresh CodeLens in the client.
+	// onReloaded is called after a freshly loaded module is published.
 	onReloaded func()
 }
 
@@ -36,91 +35,44 @@ func NewModuleLoader() *ModuleLoader {
 	return &ModuleLoader{
 		entries: make(map[string]*cacheEntry),
 		gens:    make(map[string]uint64),
-		dirty:   make(map[string]bool),
 		timers:  make(map[string]*time.Timer),
-		loading: make(map[string]chan struct{}),
+		loading: make(map[string]bool),
 	}
 }
 
-// SetOnReloaded registers a callback invoked after a background reload
-// triggered by Invalidate settles.
 func (l *ModuleLoader) SetOnReloaded(fn func()) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.onReloaded = fn
 }
 
-// Module returns the cached Module for fileURI's module, loading it on demand.
-// If a stale entry exists, it is returned immediately and a reload is
-// scheduled in the background.
-func (l *ModuleLoader) Module(fileURI string) (*Module, error) {
+// Module returns the cached Module for fileURI's module. It never blocks on
+// loading: if there is no snapshot yet it returns nil, and if the snapshot is
+// stale it returns the stale snapshot. In both cases a background reload is
+// scheduled.
+func (l *ModuleLoader) Module(fileURI string) *Module {
 	filePath := URIToPath(fileURI)
 	moduleRoot, err := findModuleRoot(filepath.Dir(filePath))
 	if err != nil {
-		return nil, err
+		return nil
 	}
 
 	l.mu.Lock()
+	defer l.mu.Unlock()
+
 	entry := l.entries[moduleRoot]
-	loadingCh := l.loading[moduleRoot]
-	l.mu.Unlock()
-
-	if entry != nil {
-		return entry.modType, nil
+	if entry == nil {
+		l.scheduleLocked(moduleRoot)
+		return nil
 	}
-
-	// No module yet: load synchronously, sharing the work with any concurrent
-	// request for the same root.
-	if loadingCh != nil {
-		<-loadingCh
-		l.mu.Lock()
-		entry = l.entries[moduleRoot]
-		l.mu.Unlock()
-		if entry != nil {
-			return entry.modType, nil
-		}
+	if entry.stale {
+		l.scheduleLocked(moduleRoot)
 	}
-
-	ch := make(chan struct{})
-	l.mu.Lock()
-	if l.loading[moduleRoot] != nil {
-		// Another goroutine started loading between our checks.
-		existing := l.loading[moduleRoot]
-		l.mu.Unlock()
-		<-existing
-		l.mu.Lock()
-		entry = l.entries[moduleRoot]
-		l.mu.Unlock()
-		if entry != nil {
-			return entry.modType, nil
-		}
-		return nil, nil
-	}
-	l.loading[moduleRoot] = ch
-	gen := l.gens[moduleRoot]
-	l.mu.Unlock()
-
-	m, err := LoadModule(moduleRoot)
-	close(ch)
-	l.mu.Lock()
-	delete(l.loading, moduleRoot)
-	if err != nil {
-		l.mu.Unlock()
-		return nil, err
-	}
-	if l.gens[moduleRoot] == gen {
-		l.entries[moduleRoot] = &cacheEntry{modType: m, loaded: time.Now(), gen: gen}
-	} else {
-		// Invalidated while loading; schedule a fresh load.
-		l.entries[moduleRoot] = &cacheEntry{modType: m, loaded: time.Now(), gen: gen}
-		l.scheduleReloadLocked(moduleRoot)
-	}
-	l.mu.Unlock()
-	return m, nil
+	return entry.mod
 }
 
 // Invalidate marks the module owning filePath as stale. The cached module is
-// kept and served while a debounced background reload runs.
+// kept and served until a future CodeLens request triggers a background reload.
 func (l *ModuleLoader) Invalidate(filePath string) {
 	moduleRoot, err := findModuleRoot(filepath.Dir(filePath))
 	if err != nil {
@@ -129,7 +81,7 @@ func (l *ModuleLoader) Invalidate(filePath string) {
 	l.InvalidateRoot(moduleRoot)
 }
 
-// InvalidateRoot marks the given module root as stale and schedules a reload.
+// InvalidateRoot marks the given module root as stale.
 func (l *ModuleLoader) InvalidateRoot(moduleRoot string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -138,58 +90,53 @@ func (l *ModuleLoader) InvalidateRoot(moduleRoot string) {
 
 func (l *ModuleLoader) invalidateRootLocked(moduleRoot string) {
 	l.gens[moduleRoot]++
-	l.dirty[moduleRoot] = true
-	l.scheduleReloadLocked(moduleRoot)
+	entry := l.entries[moduleRoot]
+	if entry != nil {
+		entry.stale = true
+	}
 }
 
-func (l *ModuleLoader) scheduleReloadLocked(moduleRoot string) {
-	if t, ok := l.timers[moduleRoot]; ok {
-		t.Reset(reloadDebounce)
+func (l *ModuleLoader) scheduleLocked(moduleRoot string) {
+	if l.loading[moduleRoot] {
+		return
+	}
+	if _, ok := l.timers[moduleRoot]; ok {
 		return
 	}
 	l.timers[moduleRoot] = time.AfterFunc(reloadDebounce, func() {
-		l.reload(moduleRoot)
+		l.startLoad(moduleRoot)
 	})
 }
 
-func (l *ModuleLoader) reload(moduleRoot string) {
+func (l *ModuleLoader) startLoad(moduleRoot string) {
 	l.mu.Lock()
 	delete(l.timers, moduleRoot)
-	if !l.dirty[moduleRoot] {
+	if l.loading[moduleRoot] {
 		l.mu.Unlock()
 		return
 	}
-	if l.loading[moduleRoot] != nil {
-		// A load is already in flight; it will reschedule if generation changed.
-		l.mu.Unlock()
-		return
-	}
-	ch := make(chan struct{})
-	l.loading[moduleRoot] = ch
-	l.dirty[moduleRoot] = false
+	l.loading[moduleRoot] = true
 	gen := l.gens[moduleRoot]
 	l.mu.Unlock()
 
 	m, err := LoadModule(moduleRoot)
-	close(ch)
 
 	l.mu.Lock()
 	delete(l.loading, moduleRoot)
 	if err != nil {
-		// Ensure a later event or request retries.
+		// Keep any previous snapshot; a later request will retry.
 		l.mu.Unlock()
 		return
 	}
-	l.entries[moduleRoot] = &cacheEntry{modType: m, loaded: time.Now(), gen: gen}
-	if l.gens[moduleRoot] != gen {
-		// More edits arrived while we were loading; load again.
-		l.dirty[moduleRoot] = true
-		l.scheduleReloadLocked(moduleRoot)
+	stale := l.gens[moduleRoot] != gen
+	l.entries[moduleRoot] = &cacheEntry{mod: m, stale: stale}
+	if stale {
+		l.scheduleLocked(moduleRoot)
 	}
-	cb := l.onReloaded
+	reloaded := l.onReloaded
 	l.mu.Unlock()
 
-	if cb != nil {
-		cb()
+	if reloaded != nil {
+		reloaded()
 	}
 }

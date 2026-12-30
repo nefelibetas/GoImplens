@@ -24,6 +24,7 @@ func (srv *Server) Initialize(s *Session, p InitializeParams) (map[string]any, e
 		"capabilities": map[string]any{
 			"textDocumentSync": map[string]any{
 				"openClose": true,
+				"change":    1, // full document sync
 				"save":      true,
 			},
 			"codeLensProvider": map[string]any{
@@ -42,13 +43,11 @@ func (srv *Server) Initialized(_ *Session, _ any) (any, error) {
 }
 
 func (srv *Server) TextDocumentCodeLens(_ *Session, p CodeLensParams) ([]CodeLens, error) {
-	m, err := srv.ml.Module(p.TextDocument.URI)
-	if err != nil {
-		return nil, err
-	}
+	m := srv.ml.Module(p.TextDocument.URI)
 	if m == nil {
 		return []CodeLens{}, nil
 	}
+	srv.syncDocToModule(p.TextDocument.URI, m)
 	lenses := m.CodeLensesFor(URIToPath(p.TextDocument.URI))
 	if lenses == nil {
 		return []CodeLens{}, nil
@@ -65,10 +64,11 @@ func (srv *Server) CodeLensResolve(_ *Session, p CodeLens) (any, error) {
 		return p, nil
 	}
 
-	m, err := srv.ml.Module(d.URI)
-	if err != nil || m == nil {
+	m := srv.ml.Module(d.URI)
+	if m == nil {
 		return p, nil
 	}
+	srv.syncDocToModule(d.URI, m)
 
 	switch d.Kind {
 	case "impl":
@@ -165,9 +165,86 @@ func countLabel(n int, noun string) string {
 	return fmt.Sprintf("%d %ss", n, noun)
 }
 
-func (srv *Server) TextDocumentDidSave(_ *Session, p DidSaveTextDocumentParams) (any, error) {
-	srv.ml.Invalidate(URIToPath(p.TextDocument.URI))
+func (srv *Server) TextDocumentDidOpen(_ *Session, p DidOpenTextDocumentParams) (any, error) {
+	path := URIToPath(p.TextDocument.URI)
+	srv.docsMu.Lock()
+	srv.docs[pathKey(path)] = &documentState{
+		path:     path,
+		current:  p.TextDocument.Text,
+		saved:    p.TextDocument.Text,
+		baseline: p.TextDocument.Text,
+	}
+	srv.docsMu.Unlock()
 	return nil, nil
+}
+
+func (srv *Server) TextDocumentDidChange(_ *Session, p DidChangeTextDocumentParams) (any, error) {
+	path := URIToPath(p.TextDocument.URI)
+	key := pathKey(path)
+
+	newText := ""
+	for _, change := range p.ContentChanges {
+		// Full sync: each change carries the complete document text.
+		newText = change.Text
+	}
+
+	srv.docsMu.Lock()
+	if doc := srv.docs[key]; doc != nil {
+		doc.current = newText
+	}
+	srv.docsMu.Unlock()
+	return nil, nil
+}
+
+func (srv *Server) TextDocumentDidClose(_ *Session, p DidCloseTextDocumentParams) (any, error) {
+	path := URIToPath(p.TextDocument.URI)
+	key := pathKey(path)
+	srv.docsMu.Lock()
+	doc := srv.docs[key]
+	delete(srv.docs, key)
+	srv.docsMu.Unlock()
+
+	if doc != nil && doc.current != doc.saved {
+		// Unsaved edits were discarded; make the next request re-read disk.
+		srv.ml.Invalidate(path)
+	}
+	return nil, nil
+}
+
+func (srv *Server) TextDocumentDidSave(_ *Session, p DidSaveTextDocumentParams) (any, error) {
+	path := URIToPath(p.TextDocument.URI)
+	key := pathKey(path)
+	srv.docsMu.Lock()
+	if doc := srv.docs[key]; doc != nil {
+		doc.saved = doc.current
+	}
+	srv.docsMu.Unlock()
+	srv.ml.Invalidate(path)
+	return nil, nil
+}
+
+// syncDocToModule brings the module's lens/location positions in line with an
+// open buffer that may contain unsaved edits. It must be called from the
+// single request-handling goroutine.
+func (srv *Server) syncDocToModule(fileURI string, m *Module) {
+	path := URIToPath(fileURI)
+	key := pathKey(path)
+
+	srv.docsMu.Lock()
+	defer srv.docsMu.Unlock()
+
+	doc := srv.docs[key]
+	if doc == nil {
+		return
+	}
+	if doc.module != m {
+		doc.module = m
+		doc.baseline = doc.saved
+	}
+	if doc.current != doc.baseline {
+		adjustModuleText(m, doc.path, doc.baseline, doc.current)
+		doc.baseline = doc.current
+	}
 }
 
 func (srv *Server) WorkspaceDidChangeWatchedFiles(_ *Session, p DidChangeWatchedFilesParams) (any, error) {
