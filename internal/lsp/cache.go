@@ -14,7 +14,7 @@ import (
 
 // cacheSchemaVersion must be bumped whenever the cached Module format or the
 // fingerprint semantics change.
-const cacheSchemaVersion = 3
+const cacheSchemaVersion = 4
 
 type moduleSnapshot struct {
 	files     map[string]string // normalized path -> declaration fingerprint (or raw/module hash)
@@ -237,6 +237,12 @@ func hashBytes(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func (s moduleSnapshot) clone() moduleSnapshot {
+	files := make(map[string]string, len(s.files))
+	maps.Copy(files, s.files)
+	return moduleSnapshot{files: files, goModHash: s.goModHash, goSumHash: s.goSumHash}
+}
+
 func (s moduleSnapshot) equal(other moduleSnapshot) bool {
 	if s.goModHash != other.goModHash || s.goSumHash != other.goSumHash {
 		return false
@@ -348,10 +354,15 @@ func writeModuleCache(moduleRoot string, snap moduleSnapshot, m *Module, include
 // loadModuleWithCache loads a module, reusing a disk snapshot when every
 // file's declaration fingerprint, go.mod and go.sum are unchanged.
 func loadModuleWithCache(moduleRoot string, includeTests bool) (*Module, error) {
+	m, _, _, err := loadModuleWithCacheInfo(moduleRoot, includeTests)
+	return m, err
+}
+
+func loadModuleWithCacheInfo(moduleRoot string, includeTests bool) (*Module, moduleSnapshot, bool, error) {
 	snap, cacheable := computeModuleSnapshot(moduleRoot, includeTests)
 	if cacheable {
 		if m := readModuleCache(moduleRoot, snap, includeTests); m != nil {
-			return m, nil
+			return m, snap, true, nil
 		}
 	}
 	m, err := loadModule(moduleRoot, func() map[string]string {
@@ -361,10 +372,24 @@ func loadModuleWithCache(moduleRoot string, includeTests bool) (*Module, error) 
 		return nil
 	}(), includeTests)
 	if err != nil {
-		return nil, err
+		return nil, moduleSnapshot{}, false, err
 	}
 	if cacheable {
 		writeModuleCache(moduleRoot, snap, m, includeTests)
 	}
+	return m, snap, cacheable, nil
+}
+
+// loadModuleWithSnapshot loads a module using an already-known snapshot (for
+// example after a single file edit), avoiding a full module rescan.
+func loadModuleWithSnapshot(moduleRoot string, snap moduleSnapshot, includeTests bool) (*Module, error) {
+	if m := readModuleCache(moduleRoot, snap, includeTests); m != nil {
+		return m, nil
+	}
+	m, err := loadModule(moduleRoot, snap.files, includeTests)
+	if err != nil {
+		return nil, err
+	}
+	writeModuleCache(moduleRoot, snap, m, includeTests)
 	return m, nil
 }

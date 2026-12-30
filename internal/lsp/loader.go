@@ -1,6 +1,7 @@
 package lsp
 
 import (
+	"log"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -11,11 +12,13 @@ import (
 // a single module reload. Reloads of an existing snapshot always run in the
 // background; cached lens data keeps being served while a new snapshot is
 // being computed.
-const reloadDebounce = 300 * time.Millisecond
+const reloadDebounce = 200 * time.Millisecond
 
 type cacheEntry struct {
-	mod   *Module
-	stale bool
+	mod     *Module
+	stale   bool
+	snap    moduleSnapshot
+	hasSnap bool
 }
 
 // ModuleLoader caches one Module per module root.
@@ -71,6 +74,7 @@ func (l *ModuleLoader) SetIncludeTests(includeTests bool) {
 		}
 		l.gens[root]++
 		entry.stale = true
+		entry.hasSnap = false
 		l.scheduleLocked(root)
 	}
 }
@@ -114,13 +118,20 @@ func (l *ModuleLoader) Module(fileURI string) (*Module, error) {
 		includeTests := l.includeTests
 		l.mu.Unlock()
 
-		m, loadErr := loadModuleWithCache(moduleRoot, includeTests)
+		start := time.Now()
+		m, snap, cacheable, loadErr := loadModuleWithCacheInfo(moduleRoot, includeTests)
+		log.Printf("goimplens: initial load of %s took %s (cacheable=%v)", moduleRoot, time.Since(start), cacheable)
 
 		l.mu.Lock()
 		delete(l.loading, moduleRoot)
 		if loadErr == nil {
 			stale := l.gens[moduleRoot] != gen
-			l.entries[moduleRoot] = &cacheEntry{mod: m, stale: stale}
+			l.entries[moduleRoot] = &cacheEntry{
+				mod:     m,
+				stale:   stale,
+				snap:    snap,
+				hasSnap: cacheable,
+			}
 			close(ch)
 			reloaded := l.onReloaded
 			l.mu.Unlock()
@@ -139,67 +150,120 @@ func (l *ModuleLoader) Module(fileURI string) (*Module, error) {
 // declaration fingerprint matches the cached snapshot, the cached analysis is
 // still valid and no reload is scheduled (body-only edits, comments, etc.).
 // Any structural change marks the module stale and schedules a debounced
-// background reload.
-func (l *ModuleLoader) Invalidate(filePath string) {
-	l.invalidateIfChanged(filePath)
+// background reload. Cached module snapshots are updated in place for the
+// changed file so reloads don't need to rescan every file in the module.
+// It reports whether a reload was triggered or the module marked stale.
+func (l *ModuleLoader) Invalidate(filePath string) bool {
+	return l.invalidateIfChanged(filePath)
 }
 
 func (l *ModuleLoader) invalidateIfChanged(filePath string) bool {
+	lower := strings.ToLower(filePath)
 	// Test files are excluded unless includeTests is enabled; saving them
 	// must not trigger a module reload when they are not analyzed.
-	if strings.HasSuffix(strings.ToLower(filePath), "_test.go") && !l.testsIncluded() {
+	if strings.HasSuffix(lower, "_test.go") && !l.testsIncluded() {
 		return false
-	}
-	moduleRoot, err := findModuleRoot(filepath.Dir(filePath))
-	if err != nil {
-		return false
-	}
-
-	// Non-Go files (e.g. go.mod) always affect analysis.
-	if !strings.EqualFold(filepath.Ext(filePath), ".go") {
-		l.InvalidateRoot(moduleRoot)
-		return true
 	}
 
 	key := pathKey(filePath)
-	l.mu.Lock()
-	entry := l.entries[moduleRoot]
-	if entry == nil {
-		// No snapshot yet; bump the generation so an in-flight load is
-		// treated as stale when it completes.
-		l.invalidateRootLocked(moduleRoot)
-		l.mu.Unlock()
-		return true
-	}
-	l.mu.Unlock()
+	isGo := strings.EqualFold(filepath.Ext(filePath), ".go")
 
-	newFP, err := fileFingerprint(filePath)
-	if err != nil {
-		// Deleted or unreadable file: fall back to a reload.
-		l.InvalidateRoot(moduleRoot)
-		return true
+	var newFP string
+	var fpErr error
+	if isGo {
+		newFP, fpErr = fileFingerprint(filePath)
 	}
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	entry = l.entries[moduleRoot]
-	if entry == nil {
-		// A reload completed or the module was cleared while we parsed.
-		// Nothing to invalidate.
-		return false
+
+	// Files in a local replace target are tracked by the snapshots of every
+	// module that depends on them, not just by the target module's own entry.
+	roots := make(map[string]bool)
+	for root, entry := range l.entries {
+		if entry == nil {
+			continue
+		}
+		if !entry.hasSnap {
+			continue
+		}
+		if _, tracked := entry.snap.files[key]; tracked {
+			roots[root] = true
+		}
 	}
-	oldFP, ok := entry.mod.fingerprints[key]
-	if ok && oldFP == newFP {
-		return false
+	// Also look up the module that owns the file so new files are added to the
+	// owning module's snapshot.
+	ownerRoot, err := findModuleRoot(filepath.Dir(filePath))
+	if err == nil {
+		if entry := l.entries[ownerRoot]; entry != nil && entry.hasSnap && isGo && fpErr == nil {
+			roots[ownerRoot] = true
+		}
 	}
-	l.invalidateRootLocked(moduleRoot)
-	return true
+	// If no in-memory snapshot covers the file, fall back to the owning module.
+	if len(roots) == 0 {
+		if err != nil {
+			return false
+		}
+		entry := l.entries[ownerRoot]
+		if entry == nil {
+			// No snapshot yet; bump the generation so an in-flight load is
+			// treated as stale when it completes.
+			l.invalidateRootLocked(ownerRoot)
+			return true
+		}
+		if !isGo {
+			entry.hasSnap = false
+			l.invalidateRootLocked(ownerRoot)
+			return true
+		}
+		if fpErr != nil {
+			l.invalidateRootLocked(ownerRoot)
+			return true
+		}
+		if oldFP, ok := entry.mod.fingerprints[key]; ok && oldFP == newFP {
+			return false
+		}
+		l.invalidateRootLocked(ownerRoot)
+		return true
+	}
+
+	changed := false
+	for root := range roots {
+		entry := l.entries[root]
+		if entry == nil {
+			continue
+		}
+		if !isGo {
+			// go.mod / go.sum and other non-Go inputs: rescan the snapshot.
+			entry.hasSnap = false
+			l.invalidateRootLocked(root)
+			changed = true
+			continue
+		}
+		if fpErr != nil {
+			// Deleted or unreadable file: rescan to drop it from the snapshot.
+			entry.hasSnap = false
+			l.invalidateRootLocked(root)
+			changed = true
+			continue
+		}
+		if oldFP, ok := entry.snap.files[key]; ok && oldFP == newFP {
+			continue
+		}
+		entry.snap.files[key] = newFP
+		l.invalidateRootLocked(root)
+		changed = true
+	}
+	return changed
 }
 
 // InvalidateRoot marks the given module root as stale and schedules a reload.
 func (l *ModuleLoader) InvalidateRoot(moduleRoot string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if entry := l.entries[moduleRoot]; entry != nil {
+		entry.hasSnap = false
+	}
 	l.invalidateRootLocked(moduleRoot)
 }
 
@@ -224,6 +288,17 @@ func (l *ModuleLoader) scheduleLocked(moduleRoot string) {
 	})
 }
 
+func countModuleLenses(m *Module) int {
+	if m == nil {
+		return 0
+	}
+	n := 0
+	for _, lenses := range m.CodeLens {
+		n += len(lenses)
+	}
+	return n
+}
+
 func (l *ModuleLoader) reload(moduleRoot string) {
 	l.mu.Lock()
 	delete(l.timers, moduleRoot)
@@ -236,9 +311,24 @@ func (l *ModuleLoader) reload(moduleRoot string) {
 	l.loading[moduleRoot] = ch
 	gen := l.gens[moduleRoot]
 	includeTests := l.includeTests
+	var snap moduleSnapshot
+	useSnap := entry.hasSnap && len(entry.snap.files) > 0
+	if useSnap {
+		snap = entry.snap.clone()
+	}
 	l.mu.Unlock()
 
-	m, err := loadModuleWithCache(moduleRoot, includeTests)
+	var m *Module
+	var err error
+	start := time.Now()
+	if useSnap {
+		m, err = loadModuleWithSnapshot(moduleRoot, snap, includeTests)
+	} else {
+		var cacheable bool
+		m, snap, cacheable, err = loadModuleWithCacheInfo(moduleRoot, includeTests)
+		useSnap = cacheable
+	}
+	loadDur := time.Since(start)
 
 	l.mu.Lock()
 	delete(l.loading, moduleRoot)
@@ -246,10 +336,17 @@ func (l *ModuleLoader) reload(moduleRoot string) {
 	if err != nil {
 		// Keep the previous snapshot; the next invalidation/request retries.
 		l.mu.Unlock()
+		log.Printf("goimplens: reload of %s failed after %s: %v", moduleRoot, loadDur, err)
 		return
 	}
+	log.Printf("goimplens: reload of %s took %s (incremental snapshot=%v, lenses=%d)", moduleRoot, loadDur, useSnap, countModuleLenses(m))
 	stale := l.gens[moduleRoot] != gen
-	l.entries[moduleRoot] = &cacheEntry{mod: m, stale: stale}
+	l.entries[moduleRoot] = &cacheEntry{
+		mod:     m,
+		stale:   stale,
+		snap:    snap,
+		hasSnap: useSnap,
+	}
 	if stale {
 		l.scheduleLocked(moduleRoot)
 	}

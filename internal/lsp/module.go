@@ -12,14 +12,15 @@ import (
 	"golang.org/x/tools/go/packages"
 )
 
-// We intentionally do not request NeedSyntax or NeedTypesInfo. go/packages
-// still type-checks the requested packages (from source) and records object
-// positions, but we avoid retaining ASTs and the large TypesInfo maps.
+// We intentionally do not retain TypesInfo or load source for dependencies.
+// Root module packages are type-checked from source (NeedSyntax) so unexported
+// declarations and source positions are available; dependencies are loaded
+// from export data via NeedImports without NeedDeps.
 const packageLoadMode = packages.NeedName |
 	packages.NeedFiles |
 	packages.NeedCompiledGoFiles |
 	packages.NeedImports |
-	packages.NeedDeps |
+	packages.NeedSyntax |
 	packages.NeedTypes
 
 // Module holds the computed CodeLens data for one Go module. It is immutable
@@ -121,8 +122,12 @@ func loadModule(root string, precomputedFingerprints map[string]string, includeT
 		if pkg == nil || pkg.Types == nil {
 			continue
 		}
-		for _, imported := range pkg.Types.Imports() {
-			if imported == nil || rootTypes[imported] || seenImported[imported] {
+		for _, importedPkg := range pkg.Imports {
+			if importedPkg == nil || importedPkg.Types == nil {
+				continue
+			}
+			imported := importedPkg.Types
+			if rootTypes[imported] || seenImported[imported] {
 				continue
 			}
 			seenImported[imported] = true

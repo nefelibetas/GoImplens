@@ -253,11 +253,19 @@ func (srv *Server) TextDocumentDidSave(_ *Session, p DidSaveTextDocumentParams) 
 	path := URIToPath(p.TextDocument.URI)
 	key := pathKey(path)
 	srv.docsMu.Lock()
+	changed := false
 	if doc := srv.docs[key]; doc != nil {
+		changed = doc.current != doc.saved
 		doc.saved = doc.current
 	}
 	srv.docsMu.Unlock()
-	srv.ml.Invalidate(path)
+	reload := srv.ml.Invalidate(path)
+	// When the declaration fingerprint is unchanged no background reload runs,
+	// but any in-buffer edits may still have shifted lens positions. Ask the
+	// client to re-request CodeLens so it gets the shifted positions at once.
+	if changed && !reload {
+		srv.refreshCodeLenses()
+	}
 	return nil, nil
 }
 
