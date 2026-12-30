@@ -1,17 +1,15 @@
 # GoImplens
 
-> Repository: https://github.com/nefelibetas/GoImplens
-
 Go language server providing CodeLens for the [GoImplens Zed extension](https://github.com/nefelibetas/zed-goimplens).
 
-Fork of [vectier/golens](https://github.com/vectier/golens) with:
+A fork of [vectier/golens](https://github.com/vectier/golens) focused on interface implementation relationships in Go.
 
-- Windows URI/path support (`file:///C:/...`, UNC `file://host/share`, case-insensitive map keys).
-- Removed interface *reference* counts (only implementation counts remain).
-- New **method CodeLens**: concrete methods show `implements pkg.Interface` and jump to the interface method declarations.
-- Lower load cost: type-check only via `go/packages` without retaining ASTs/TypesInfo; candidate interfaces found by method name instead of checking every interface × every type.
-- Incremental saves: each file's type declarations and method signatures are fingerprinted on load. Saves that only change function bodies, comments or other non-structural code skip the full module reload entirely.
-- Background cache invalidation on structural save/watch events with debounced reload and `workspace/codeLens/refresh`.
+## Features
+
+- **Interface implementation count** — non-empty interface declarations get `N implementations`.
+- **Navigate to implementations** — clicking the lens lists the concrete types in the current module that implement the interface.
+- **Method implementation markers** — methods declared on concrete types get `implements pkg.Interface` (or a comma-separated list when a method satisfies several interfaces) and jump to the interface method declaration on click. Imported interfaces such as `io.Writer` are resolved to their source declarations on demand.
+- **Incremental analysis** — saves that only change function bodies, comments, or other non-structural code skip the full module reload.
 
 ## CodeLens output
 
@@ -20,7 +18,16 @@ Fork of [vectier/golens](https://github.com/vectier/golens) with:
 | Non-empty interface declaration | `N implementations` (with up to 2 concrete type names) | Show concrete implementing types (name + position) |
 | Method declared on a concrete type | `implements pkg.Interface` (or list) | Jump to the interface method declaration(s) |
 
-Only methods declared directly on the type get lenses; promoted/embedded methods are attributed to their declaring type.
+Only methods declared directly on the type get lenses; promoted/embedded methods are attributed to their declaring type. Implementation counts cover concrete types declared in the current module; `_test.go` implementations are excluded.
+
+## How it works
+
+- The module is loaded with `go/packages` without retaining ASTs or `TypesInfo`.
+- Candidate interfaces for a concrete type are narrowed by method name before checking `types.Implements`.
+- Each module file gets a declaration fingerprint (type declarations and method signatures) at load time. On save, if the fingerprint is unchanged, the cached analysis remains valid; structural changes schedule a debounced background reload followed by a `workspace/codeLens/refresh`.
+- The first CodeLens request waits for the initial module load so every open editor gets correct lenses. Subsequent reloads never block requests and keep serving the previous snapshot until the new one is ready.
+- Cached lens positions are shifted on in-buffer edits, so CodeLens stays aligned while typing and pressing Enter.
+- Paths are normalized across platforms, including Windows drive letters (`file:///C:/...`), UNC shares, and case-insensitive path matching.
 
 ## Development
 
