@@ -8,7 +8,7 @@ A fork of [vectier/golens](https://github.com/vectier/golens) focused on interfa
 
 - **Interface implementation count** — non-empty interface declarations get `N implementations`.
 - **Navigate to implementations** — clicking the lens lists the concrete types in the current module that implement the interface.
-- **Method implementation markers** — methods declared on concrete types get `implements pkg.Interface` (or a comma-separated list when a method satisfies several interfaces) and jump to the interface method declaration on click. Imported interfaces such as `io.Writer` are resolved to their source declarations on demand.
+- **Method implementation markers** — methods declared on concrete types get `implements pkg.Interface` (or a comma-separated list when a method satisfies several interfaces) and jump to the interface method declaration on click. Both interfaces declared in the current module and imported/standard-library interfaces such as `io.Writer` are supported; imported interface method locations are resolved from source on demand.
 - **Incremental analysis** — saves that only change function bodies, comments, or other non-structural code skip the full module reload.
 
 ## CodeLens output
