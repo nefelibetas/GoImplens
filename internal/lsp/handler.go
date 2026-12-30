@@ -43,8 +43,8 @@ func (srv *Server) Initialized(_ *Session, _ any) (any, error) {
 }
 
 func (srv *Server) TextDocumentCodeLens(_ *Session, p CodeLensParams) ([]CodeLens, error) {
-	m := srv.ml.Module(p.TextDocument.URI)
-	if m == nil {
+	m, err := srv.ml.Module(p.TextDocument.URI)
+	if err != nil || m == nil {
 		return []CodeLens{}, nil
 	}
 	srv.syncDocToModule(p.TextDocument.URI, m)
@@ -64,8 +64,8 @@ func (srv *Server) CodeLensResolve(_ *Session, p CodeLens) (any, error) {
 		return p, nil
 	}
 
-	m := srv.ml.Module(d.URI)
-	if m == nil {
+	m, err := srv.ml.Module(d.URI)
+	if err != nil || m == nil {
 		return p, nil
 	}
 	srv.syncDocToModule(d.URI, m)

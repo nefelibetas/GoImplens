@@ -89,24 +89,9 @@ func (Person) Greet() string { return "hi" }
 		},
 	})
 
-	// First CodeLens request must not block: it returns an empty list while the
-	// module is loaded in the background.
-	first := request(2, "textDocument/codeLens", map[string]any{
-		"textDocument": map[string]any{"uri": fileURI},
-	})
-	if result, ok := first["result"].([]any); !ok || len(result) != 0 {
-		t.Fatalf("expected empty initial lens list, got %v", first)
-	}
-
-	// The server sends workspace/codeLens/refresh after loading; wait for it.
-	for {
-		m := readMsg()
-		if m["method"] == "workspace/codeLens/refresh" {
-			break
-		}
-	}
-
-	lensResp := request(3, "textDocument/codeLens", map[string]any{
+	// First CodeLens request waits for the initial module load, so every
+	// buffer (including background tabs) gets its lenses right away.
+	lensResp := request(2, "textDocument/codeLens", map[string]any{
 		"textDocument": map[string]any{"uri": fileURI},
 	})
 	result, ok := lensResp["result"].([]any)
