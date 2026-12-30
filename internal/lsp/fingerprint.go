@@ -131,6 +131,13 @@ func buildFingerprints(roots []*packages.Package) map[string]string {
 		}
 	}
 
+	return fingerprintFiles(files)
+}
+
+// fingerprintFiles fingerprints the given files in parallel. Files that fail
+// to parse fall back to a hash of their raw bytes (prefixed so it can never
+// collide with a declaration fingerprint); unreadable files are omitted.
+func fingerprintFiles(files []string) map[string]string {
 	out := make(map[string]string, len(files))
 	if len(files) == 0 {
 		return out
@@ -147,15 +154,17 @@ func buildFingerprints(roots []*packages.Package) map[string]string {
 
 	var wg sync.WaitGroup
 	wg.Add(workers)
-	for i := 0; i < workers; i++ {
+	for range workers {
 		go func() {
 			defer wg.Done()
 			for file := range jobs {
 				fp, err := fileFingerprint(file)
 				if err != nil {
-					// A missing fingerprint makes Invalidate treat the file as
-					// changed, which is the safe default.
-					continue
+					raw, readErr := os.ReadFile(file)
+					if readErr != nil {
+						continue
+					}
+					fp = "!unparsed:" + hashBytes(raw)
 				}
 				results <- result{key: pathKey(file), fp: fp}
 			}

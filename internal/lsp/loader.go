@@ -115,6 +115,11 @@ func (l *ModuleLoader) Invalidate(filePath string) {
 }
 
 func (l *ModuleLoader) invalidateIfChanged(filePath string) bool {
+	// Test files are excluded from module analysis; saving them must not
+	// trigger a module reload.
+	if strings.HasSuffix(strings.ToLower(filePath), "_test.go") {
+		return false
+	}
 	moduleRoot, err := findModuleRoot(filepath.Dir(filePath))
 	if err != nil {
 		return false

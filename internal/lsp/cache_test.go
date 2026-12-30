@@ -89,21 +89,70 @@ func (p *Person) Bye() string { return "bye" }
 	}
 }
 
-func TestModuleCacheDisabledWithReplace(t *testing.T) {
+func TestModuleCacheInvalidatesLocalReplaceTarget(t *testing.T) {
+	cacheDir := t.TempDir()
+	t.Setenv("GOIMPLENS_CACHE_DIR", cacheDir)
+
+	base := t.TempDir()
+	root := filepath.Join(base, "app")
+	other := filepath.Join(base, "other")
+	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/replaced\n\ngo 1.26\n\nrequire example.com/other v0.0.0\n\nreplace example.com/other => ../other\n")
+	writeFile(t, filepath.Join(root, "demo.go"), "package replaced\n\nimport \"example.com/other\"\n\ntype T struct{}\n\nvar _ = other.Kind{}\n")
+	writeFile(t, filepath.Join(other, "go.mod"), "module example.com/other\n\ngo 1.26\n")
+	otherFile := filepath.Join(other, "other.go")
+	writeFile(t, otherFile, "package other\n\ntype Kind struct{}\n")
+
+	if _, err := loadModuleWithCache(root); err != nil {
+		t.Fatalf("first load: %v", err)
+	}
+
+	snap, ok := computeModuleSnapshot(root)
+	if !ok {
+		t.Fatal("module with local replace should be cacheable")
+	}
+	if readModuleCache(root, snap) == nil {
+		t.Fatal("expected cache hit before target change")
+	}
+
+	// Changing a declaration in the local replace target must invalidate the cache.
+	writeFile(t, otherFile, "package other\n\ntype Kind struct{ N int }\n")
+	newSnap, ok := computeModuleSnapshot(root)
+	if !ok {
+		t.Fatal("module should still be cacheable")
+	}
+	if readModuleCache(root, newSnap) != nil {
+		t.Fatal("cache must miss after local replace target change")
+	}
+}
+
+func TestInvalidateSkipsTestAndExcludedFiles(t *testing.T) {
 	cacheDir := t.TempDir()
 	t.Setenv("GOIMPLENS_CACHE_DIR", cacheDir)
 
 	root := t.TempDir()
-	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/replaced\n\ngo 1.26\n\nreplace example.com/other => ../other\n")
-	writeFile(t, filepath.Join(root, "demo.go"), "package replaced\n\ntype T struct{}\n")
+	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/skip\n\ngo 1.26\n")
+	mainFile := filepath.Join(root, "demo.go")
+	writeFile(t, mainFile, "package skip\n\ntype T struct{}\n")
+	testFile := filepath.Join(root, "demo_test.go")
+	writeFile(t, testFile, "package skip\n\nfunc TestX(t *testing.T) {}\n")
+	excluded := filepath.Join(root, "plat_windows_arm64.go")
+	writeFile(t, excluded, "//go:build windows && arm64\n\npackage skip\n\ntype W struct{}\n")
 
-	if _, ok := computeModuleSnapshot(root); ok {
-		t.Fatal("module with replace directive must not be cacheable")
+	ml := NewModuleLoader()
+	if _, err := ml.Module(PathToURI(mainFile)); err != nil {
+		t.Fatal(err)
+	}
+	if ml.invalidateIfChanged(testFile) {
+		t.Fatal("test file save must not invalidate")
+	}
+	if ml.invalidateIfChanged(excluded) {
+		t.Fatal("body-only edit in platform-excluded file must not invalidate")
 	}
 
-	entries, _ := os.ReadDir(cacheDir)
-	if len(entries) != 0 {
-		t.Fatalf("expected no cache files, got %d", len(entries))
+	// Removing the build constraint must still trigger a reload.
+	writeFile(t, excluded, "package skip\n\ntype W struct{}\n")
+	if !ml.invalidateIfChanged(excluded) {
+		t.Fatal("build constraint change must invalidate")
 	}
 }
 

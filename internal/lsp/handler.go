@@ -255,7 +255,11 @@ func (srv *Server) WorkspaceDidChangeWatchedFiles(_ *Session, p DidChangeWatched
 	byRoot := make(map[string][]string)
 	for _, e := range p.Changes {
 		filePath := URIToPath(e.URI)
-		if !strings.HasSuffix(strings.ToLower(filePath), ".go") && filepath.Base(filePath) != "go.mod" {
+		lowerPath := strings.ToLower(filePath)
+		if !strings.HasSuffix(lowerPath, ".go") && filepath.Base(filePath) != "go.mod" {
+			continue
+		}
+		if strings.HasSuffix(lowerPath, "_test.go") {
 			continue
 		}
 		root, err := findModuleRoot(filepath.Dir(filePath))

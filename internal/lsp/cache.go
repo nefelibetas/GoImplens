@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,10 +14,10 @@ import (
 
 // cacheSchemaVersion must be bumped whenever the cached Module format or the
 // fingerprint semantics change.
-const cacheSchemaVersion = 1
+const cacheSchemaVersion = 2
 
 type moduleSnapshot struct {
-	files     map[string]string // normalized path -> declaration fingerprint
+	files     map[string]string // normalized path -> declaration fingerprint (or raw/module hash)
 	goModHash string
 	goSumHash string
 }
@@ -56,16 +57,12 @@ func moduleCacheFile(moduleRoot string) string {
 }
 
 // computeModuleSnapshot fingerprints every non-test Go file in the module and
-// hashes go.mod/go.sum. It returns ok=false when caching should be bypassed
-// (unparseable files, local replace directives, missing module dir).
+// in any local replace targets, and hashes go.mod/go.sum. Local replace
+// targets are walked recursively so edits there invalidate the cache too.
+// It returns ok=false when the file set cannot be determined reliably.
 func computeModuleSnapshot(moduleRoot string) (moduleSnapshot, bool) {
 	modBytes, err := os.ReadFile(filepath.Join(moduleRoot, "go.mod"))
 	if err != nil {
-		return moduleSnapshot{}, false
-	}
-	if hasReplaceDirective(string(modBytes)) {
-		// Local replace targets can change without touching this module's
-		// files, so a file-based cache key would be unsound.
 		return moduleSnapshot{}, false
 	}
 	snap := moduleSnapshot{
@@ -76,14 +73,69 @@ func computeModuleSnapshot(moduleRoot string) (moduleSnapshot, bool) {
 		snap.goSumHash = hashBytes(sumBytes)
 	}
 
+	var files []string
+	seenDir := make(map[string]bool)
 	ok := true
-	_ = filepath.WalkDir(moduleRoot, func(path string, d fs.DirEntry, err error) error {
+
+	var walkModule func(dir string, goMod []byte)
+	walkModule = func(dir string, goMod []byte) {
+		key := pathKey(dir)
+		if seenDir[key] {
+			return
+		}
+		seenDir[key] = true
+
+		goFiles, walkOK := collectModuleGoFiles(dir)
+		if !walkOK {
+			ok = false
+			return
+		}
+		files = append(files, goFiles...)
+
+		// Include go.mod/go.sum hashes of local replace targets so edits to
+		// their module definition also invalidate this module's snapshot.
+		if key != pathKey(moduleRoot) {
+			for _, name := range []string{"go.mod", "go.sum"} {
+				target := filepath.Join(dir, name)
+				if data, readErr := os.ReadFile(target); readErr == nil {
+					snap.files[pathKey(target)] = hashBytes(data)
+				}
+			}
+		}
+
+		for _, target := range localReplaceDirs(dir, goMod) {
+			targetMod, readErr := os.ReadFile(filepath.Join(target, "go.mod"))
+			if readErr != nil {
+				ok = false
+				return
+			}
+			walkModule(target, targetMod)
+		}
+	}
+	walkModule(moduleRoot, modBytes)
+	if !ok || len(files) == 0 {
+		return moduleSnapshot{}, false
+	}
+
+	maps.Copy(snap.files, fingerprintFiles(files))
+	if len(snap.files) == 0 {
+		return moduleSnapshot{}, false
+	}
+	return snap, true
+}
+
+// collectModuleGoFiles lists non-test Go files in dir, skipping hidden and
+// unrelated directories the same way the module scan does.
+func collectModuleGoFiles(dir string) ([]string, bool) {
+	var files []string
+	ok := true
+	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			ok = false
 			return fs.SkipAll
 		}
 		if d.IsDir() {
-			if path == moduleRoot {
+			if path == dir {
 				return nil
 			}
 			name := d.Name()
@@ -94,33 +146,20 @@ func computeModuleSnapshot(moduleRoot string) (moduleSnapshot, bool) {
 			return nil
 		}
 		name := d.Name()
-		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
-			return nil
+		if strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") {
+			files = append(files, path)
 		}
-		fp, fpErr := fileFingerprint(path)
-		if fpErr != nil {
-			// Files that fail to parse are not loaded by go/packages, but their
-			// content must still affect the cache key so that fixing them
-			// invalidates the cached snapshot. Hash the raw bytes with a
-			// distinct prefix.
-			raw, readErr := os.ReadFile(path)
-			if readErr != nil {
-				ok = false
-				return fs.SkipAll
-			}
-			fp = "!unparsed:" + hashBytes(raw)
-		}
-		snap.files[pathKey(path)] = fp
 		return nil
 	})
-	if !ok || len(snap.files) == 0 {
-		return moduleSnapshot{}, false
-	}
-	return snap, true
+	return files, ok
 }
 
-func hasReplaceDirective(goMod string) bool {
-	for raw := range strings.SplitSeq(goMod, "\n") {
+// localReplaceDirs parses the go.mod replace directives and returns absolute
+// directories of local replacement targets.
+func localReplaceDirs(moduleRoot string, goMod []byte) []string {
+	var dirs []string
+	inBlock := false
+	for raw := range strings.SplitSeq(string(goMod), "\n") {
 		line := strings.TrimSpace(raw)
 		if idx := strings.Index(line, "//"); idx >= 0 {
 			line = strings.TrimSpace(line[:idx])
@@ -128,12 +167,59 @@ func hasReplaceDirective(goMod string) bool {
 		if line == "" {
 			continue
 		}
-		fields := strings.Fields(line)
-		if len(fields) > 0 && fields[0] == "replace" {
-			return true
+		if line == "replace (" {
+			inBlock = true
+			continue
+		}
+		if inBlock && line == ")" {
+			inBlock = false
+			continue
+		}
+		if inBlock {
+			// inside replace block: parse the line below
+		} else if strings.HasPrefix(line, "replace (") {
+			inBlock = true
+			rest := strings.TrimSpace(strings.TrimPrefix(line, "replace ("))
+			if rest != "" && rest != ")" {
+				if dir := parseReplaceTarget(moduleRoot, rest); dir != "" {
+					dirs = append(dirs, dir)
+				}
+			}
+			if strings.HasSuffix(rest, ")") {
+				inBlock = false
+			}
+			continue
+		} else if after, ok := strings.CutPrefix(line, "replace "); ok {
+			line = strings.TrimSpace(after)
+		} else {
+			continue
+		}
+		if dir := parseReplaceTarget(moduleRoot, line); dir != "" {
+			dirs = append(dirs, dir)
 		}
 	}
-	return false
+	return dirs
+}
+
+func parseReplaceTarget(moduleRoot, directive string) string {
+	_, rhs, ok := strings.Cut(directive, "=>")
+	if !ok {
+		return ""
+	}
+	fields := strings.Fields(rhs)
+	if len(fields) != 1 {
+		// "old => new v1.2.3" replaces with a module version, not a local dir.
+		return ""
+	}
+	target := fields[0]
+	if !strings.HasPrefix(target, ".") && !filepath.IsAbs(target) {
+		// Bare module paths are handled as versioned replacements.
+		return ""
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(moduleRoot, target)
+	}
+	return filepath.Clean(target)
 }
 
 func hashBytes(b []byte) string {
@@ -243,9 +329,7 @@ func writeModuleCache(moduleRoot string, snap moduleSnapshot, m *Module) {
 	if err := os.Rename(tmpName, file); err != nil {
 		os.Remove(tmpName)
 		_ = os.Remove(file)
-		if err := os.Rename(tmpName, file); err != nil {
-			_ = os.Rename(tmpName, file)
-		}
+		_ = os.Rename(tmpName, file)
 	}
 }
 
@@ -258,7 +342,12 @@ func loadModuleWithCache(moduleRoot string) (*Module, error) {
 			return m, nil
 		}
 	}
-	m, err := LoadModule(moduleRoot)
+	m, err := loadModule(moduleRoot, func() map[string]string {
+		if cacheable {
+			return snap.files
+		}
+		return nil
+	}())
 	if err != nil {
 		return nil, err
 	}

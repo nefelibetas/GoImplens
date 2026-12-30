@@ -75,6 +75,11 @@ type concreteInfo struct {
 
 // LoadModule loads every package under root and builds the CodeLens model.
 func LoadModule(root string) (*Module, error) {
+	return loadModule(root, nil)
+}
+
+// loadModule is LoadModule with optional precomputed module fingerprints.
+func loadModule(root string, precomputedFingerprints map[string]string) (*Module, error) {
 	cfg := &packages.Config{Mode: packageLoadMode, Dir: root}
 	pkgs, err := packages.Load(cfg, "./...")
 	if err != nil {
@@ -86,7 +91,10 @@ func LoadModule(root string) (*Module, error) {
 		Implementations:       make(map[string][]Implementation),
 		MethodImplementations: make(map[string][]MethodImplementation),
 		CodeLens:              make(map[string][]CodeLens),
-		fingerprints:          buildFingerprints(pkgs),
+		fingerprints:          precomputedFingerprints,
+	}
+	if m.fingerprints == nil {
+		m.fingerprints = buildFingerprints(pkgs)
 	}
 
 	allInterfaces := make(map[string]*interfaceInfo)
