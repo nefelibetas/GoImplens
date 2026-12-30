@@ -104,12 +104,21 @@ func (Person) Greet() string { return "hi" }
 
 	titles := map[string]string{}
 	for i, raw := range result {
+		user := raw.(map[string]any)
+		if _, ok := user["command"]; !ok {
+			// Legacy/other clients may still resolve; Zed receives resolved lenses.
+		}
 		lens := raw.(map[string]any)
-		resp := request(10+i, "codeLens/resolve", lens)
-		res := resp["result"].(map[string]any)
+		var res map[string]any
+		if _, hasCommand := lens["command"]; hasCommand {
+			res = lens
+		} else {
+			resp := request(10+i, "codeLens/resolve", lens)
+			res = resp["result"].(map[string]any)
+		}
 		cmd, ok := res["command"].(map[string]any)
 		if !ok {
-			t.Fatalf("resolved lens %d has no command: %v", i, res)
+			t.Fatalf("lens %d has no command: %v", i, res)
 		}
 		title := cmd["title"].(string)
 		rng := res["range"].(map[string]any)["start"].(map[string]any)
@@ -124,6 +133,17 @@ func (Person) Greet() string { return "hi" }
 		if cmd["command"] != "editor.action.showReferences" {
 			t.Fatalf("unexpected command: %v", cmd["command"])
 		}
+	}
+	for _, raw := range result {
+		if _, ok := raw.(map[string]any)["command"]; !ok {
+			t.Fatalf("textDocument/codeLens must return fully resolved lenses, got %v", raw)
+		}
+	}
+
+	caps := initResp["result"].(map[string]any)["capabilities"].(map[string]any)
+	cl := caps["codeLensProvider"].(map[string]any)
+	if cl["resolveProvider"] != false {
+		t.Fatalf("codeLensProvider.resolveProvider = %v, want false", cl["resolveProvider"])
 	}
 
 	// Simulate pressing Enter twice above the interface declaration. The

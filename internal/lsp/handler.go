@@ -32,7 +32,10 @@ func (srv *Server) Initialize(s *Session, p InitializeParams) (map[string]any, e
 				"save":      true,
 			},
 			"codeLensProvider": map[string]any{
-				"resolveProvider": true,
+				// Lenses are returned fully resolved (title and command) in a
+				// single textDocument/codeLens response, avoiding a per-lens
+				// codeLens/resolve round trip before Zed can render them.
+				"resolveProvider": false,
 			},
 		},
 		"serverInfo": map[string]any{
@@ -69,10 +72,14 @@ func (srv *Server) TextDocumentCodeLens(_ *Session, p CodeLensParams) ([]CodeLen
 	}
 	srv.syncDocToModule(p.TextDocument.URI, m)
 	lenses := m.CodeLensesFor(URIToPath(p.TextDocument.URI))
-	if lenses == nil {
+	if len(lenses) == 0 {
 		return []CodeLens{}, nil
 	}
-	return lenses, nil
+	resolved := make([]CodeLens, 0, len(lenses))
+	for _, lens := range lenses {
+		resolved = append(resolved, resolveCodeLens(m, lens))
+	}
+	return resolved, nil
 }
 
 func (srv *Server) CodeLensResolve(_ *Session, p CodeLens) (any, error) {
@@ -89,6 +96,19 @@ func (srv *Server) CodeLensResolve(_ *Session, p CodeLens) (any, error) {
 		return p, nil
 	}
 	srv.syncDocToModule(d.URI, m)
+	return resolveCodeLens(m, p), nil
+}
+
+// resolveCodeLens attaches the display title and click command to a lens using
+// the module snapshot.
+func resolveCodeLens(m *Module, p CodeLens) CodeLens {
+	if p.Data == nil {
+		return p
+	}
+	var d CodeLensData
+	if err := json.Unmarshal(*p.Data, &d); err != nil {
+		return p
+	}
 
 	switch d.Kind {
 	case "impl":
@@ -105,7 +125,7 @@ func (srv *Server) CodeLensResolve(_ *Session, p CodeLens) (any, error) {
 	case "method":
 		refs := m.MethodImplementations[d.Key]
 		if len(refs) == 0 {
-			return p, nil
+			return p
 		}
 		names := interfaceNames(refs)
 		p.Command = &Command{
@@ -113,10 +133,8 @@ func (srv *Server) CodeLensResolve(_ *Session, p CodeLens) (any, error) {
 			Command: "editor.action.showReferences",
 			Args:    []any{d.URI, p.Range.Start, uniqueInterfaceLocations(refs)},
 		}
-	default:
-		return p, nil
 	}
-	return p, nil
+	return p
 }
 
 func shortImplementationNames(impls []Implementation) string {
