@@ -57,6 +57,8 @@ type interfaceInfo struct {
 	displayName string
 	isModule    bool
 	fset        *token.FileSet
+	pkgPath     string
+	typeName    string
 }
 
 type concreteInfo struct {
@@ -98,6 +100,7 @@ func LoadModule(root string) (*Module, error) {
 	// Interfaces from direct imports let method lenses say e.g.
 	// "implements io.Reader" without loading syntax for the whole dependency
 	// graph.
+	filesByPath := collectPackageFiles(pkgs)
 	seenImported := make(map[*types.Package]bool)
 	for _, pkg := range pkgs {
 		if pkg == nil || pkg.Types == nil {
@@ -111,6 +114,8 @@ func LoadModule(root string) (*Module, error) {
 			collectImportedInterfaces(imported, allInterfaces)
 		}
 	}
+
+	resolver := newSourceResolver(filesByPath)
 
 	// Interface lenses are only emitted for interfaces declared in the module.
 	for key, ii := range moduleInterfaces {
@@ -202,6 +207,8 @@ func LoadModule(root string) (*Module, error) {
 				}
 				if loc, ok := objectLocation(ii.fset, im.Pos(), im.Name()); ok {
 					ref.Location = loc
+				} else {
+					ref.Location = resolver.methodLocation(ii.pkgPath, ii.typeName, im.Pkg().Path(), im.Name())
 				}
 				methodRefs[methodKey] = append(methodRefs[methodKey], ref)
 			}
@@ -266,6 +273,34 @@ func addCodeLens(m map[string][]CodeLens, loc Location, key, kind string) {
 	m[fileKey] = append(m[fileKey], CodeLensWithData(loc.Range, loc.URI, key, kind))
 }
 
+// collectPackageFiles gathers source files (GoFiles) for the roots and every
+// transitive dependency. They are used to resolve declaration positions in
+// imported packages, which are otherwise only available as export data.
+func collectPackageFiles(roots []*packages.Package) map[string][]string {
+	out := make(map[string][]string)
+	var walk func(p *packages.Package)
+	walk = func(p *packages.Package) {
+		if p == nil || p.PkgPath == "" {
+			return
+		}
+		if _, seen := out[p.PkgPath]; seen {
+			return
+		}
+		files := p.GoFiles
+		if len(files) == 0 {
+			files = p.CompiledGoFiles
+		}
+		out[p.PkgPath] = files
+		for _, imp := range p.Imports {
+			walk(imp)
+		}
+	}
+	for _, pkg := range roots {
+		walk(pkg)
+	}
+	return out
+}
+
 func collectRootPackage(
 	pkg *packages.Package,
 	allInterfaces map[string]*interfaceInfo,
@@ -300,6 +335,8 @@ func collectRootPackage(
 				displayName: typeDisplayName(named),
 				isModule:    true,
 				fset:        pkg.Fset,
+				pkgPath:     obj.Pkg().Path(),
+				typeName:    obj.Name(),
 			}
 			moduleInterfaces[key] = ii
 			allInterfaces[key] = ii
@@ -349,19 +386,17 @@ func collectImportedInterfaces(pkg *types.Package, allInterfaces map[string]*int
 		if _, exists := allInterfaces[key]; exists {
 			continue
 		}
-		// Imported packages are not parsed from source, so method and type
-		// positions usually point into export data and are not useful for
-		// navigation. Keep the declaration only when it maps to a real file.
-		fset := token.NewFileSet()
-		loc, _ := objectLocation(fset, obj.Pos(), obj.Name())
+		// Source positions for imported packages are resolved on demand by
+		// sourceResolver when a concrete method matches this interface.
 		allInterfaces[key] = &interfaceInfo{
 			key:         key,
 			named:       named,
 			iface:       iface,
-			location:    loc,
 			displayName: typeDisplayName(named),
 			isModule:    false,
-			fset:        fset,
+			pkgPath:     pkg.Path(),
+			typeName:    obj.Name(),
+			location:    Location{},
 		}
 	}
 }

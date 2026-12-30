@@ -129,6 +129,51 @@ func (Cat) Sound() string { return "meow" }
 	}
 }
 
+func TestImportedInterfaceMethodLocation(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/demo\n\ngo 1.26\n")
+	writeFile(t, filepath.Join(root, "demo.go"), `package demo
+
+import "io"
+
+type Buf struct{}
+
+func (Buf) Write(p []byte) (int, error) { return len(p), nil }
+
+var _ io.Writer = Buf{}
+`)
+
+	m, err := LoadModule(root)
+	if err != nil {
+		t.Fatalf("LoadModule: %v", err)
+	}
+
+	refs := m.MethodImplementations["example.com/demo.Buf.Write"]
+	if len(refs) == 0 {
+		t.Fatalf("Buf.Write has no interface references")
+	}
+	var writer *MethodImplementation
+	for i := range refs {
+		if refs[i].InterfaceName == "io.Writer" {
+			writer = &refs[i]
+			break
+		}
+	}
+	if writer == nil {
+		t.Fatalf("Buf.Write references = %+v, want io.Writer", refs)
+	}
+	if writer.Location.URI == "" {
+		t.Fatalf("io.Writer location is empty; click would do nothing")
+	}
+	path := filepath.ToSlash(URIToPath(writer.Location.URI))
+	if !strings.HasSuffix(path, "/io/io.go") {
+		t.Fatalf("io.Writer location path = %q, want .../io/io.go", path)
+	}
+	if writer.Location.Range.Start.Line == 0 {
+		t.Fatalf("io.Writer location line = %v, want non-zero", writer.Location.Range.Start.Line)
+	}
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
